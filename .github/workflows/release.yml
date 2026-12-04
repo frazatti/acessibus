@@ -6,17 +6,10 @@ on:
     paths:
       - prototipo-front/package.json
       - CHANGELOG.md
-  # Auto-merges feitos via GITHUB_TOKEN no promote-pr.yml suprimem on:push em main;
-  # encadear após o CI em dev garante que a release seja publicada automaticamente após o merge.
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [dev]
   workflow_dispatch:
 
 permissions:
   contents: write
-  pull-requests: read
 
 concurrency:
   group: release
@@ -24,24 +17,8 @@ concurrency:
 
 jobs:
   release:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     steps:
-      - name: Wait for auto-merge PR (dev -> main)
-        if: github.event_name == 'workflow_run'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          for i in $(seq 1 18); do
-            AUTO=$(gh pr list --repo "${{ github.repository }}" --base main --head dev --state open --json autoMergeRequest --jq '.[0].autoMergeRequest != null' || echo "false")
-            if [ "$AUTO" != "true" ]; then
-              echo "Nenhum PR com auto-merge pendente (checagem $i)."
-              break
-            fi
-            echo "Aguardando auto-merge concluir ($i/18)..."
-            sleep 5
-          done
-
       - name: Checkout main
         uses: actions/checkout@v5
         with:
