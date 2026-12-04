@@ -14,6 +14,9 @@ import json
 import os
 import math
 import logging
+import time
+
+START_TIME = time.time()
 
 # ============================================================================
 # Monkey Patch da biblioteca google-adk
@@ -79,6 +82,15 @@ app.add_middleware(
 # Configura as respostas padrão de erro do FastAPI caso um limite seja atingido
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+@app.get("/health")
+async def health():
+    from modules.runner import active_audio_sessions
+    return {
+        "status": "ok",
+        "active_audio_sessions": len(active_audio_sessions),
+        "uptime_sec": int(time.time() - START_TIME),
+    }
 
 @app.post("/chat")
 # Aplica limite de requisições por IP (ex: 5 requisições por minuto) para evitar abusos

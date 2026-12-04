@@ -146,7 +146,7 @@ export default function App() {
       }
 
       const handleOrientation = (e: DeviceOrientationEvent) => {
-        const heading = (e as any).webkitCompassHeading || (e.alpha ? 360 - e.alpha : null);
+        const heading = (e as DeviceOrientationEvent & { webkitCompassHeading?: number }).webkitCompassHeading || (e.alpha ? 360 - e.alpha : null);
         setCurrentPos(prev => {
           const next = { ...prev, heading };
           currentPosRef.current = { ...currentPosRef.current, heading };
@@ -232,7 +232,9 @@ export default function App() {
   // ===================== ÁUDIO LOGIC =====================
   const startRecording = async () => {
     try {
-      const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
+      const AudioCtx = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) throw new Error("AudioContext não suportado");
+      const audioContext = new AudioCtx({ sampleRate: 16000 });
       audioContextRef.current = audioContext;
       if (audioContext.state === 'suspended') {
         await audioContext.resume();
@@ -393,7 +395,7 @@ export default function App() {
     if (silenceSourceRef.current) {
       try {
         silenceSourceRef.current.stop();
-      } catch (_e) { /* ignore */ }
+      } catch { /* ignore */ }
       silenceSourceRef.current = null;
     }
 
@@ -434,6 +436,9 @@ export default function App() {
     }
   };
 
+  const handleMicToggleRef = useRef(handleMicToggle);
+  handleMicToggleRef.current = handleMicToggle;
+
   // Atalho de Teclado para alternar microfone (Espaço, quando não está em input/botão)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -441,13 +446,13 @@ export default function App() {
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
       if (e.code === 'Space' && mode === 'audio' && !e.repeat) {
         e.preventDefault();
-        handleMicToggle();
+        handleMicToggleRef.current();
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isRecording, isMuted, mode]);
+  }, [mode]);
 
 
   // ===================== TEXT CHAT LOGIC =====================
@@ -518,8 +523,8 @@ export default function App() {
         sessionId: `sessao_${Math.random().toString(36).substr(2, 9)}`
       });
       setIsAuthenticated(true);
-    } catch (err: any) {
-      setLoginError(err.message);
+    } catch (err: unknown) {
+      setLoginError(err instanceof Error ? err.message : "Falha na autenticação");
     } finally {
       setIsLoggingIn(false);
     }

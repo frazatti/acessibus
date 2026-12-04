@@ -1,7 +1,14 @@
 .venv
+**/.venv
+linvenv
+**/linvenv
 __pycache__
+**/__pycache__
 *.pyc
+*.pyo
 *.log
 sessions
 .adk
+.env
 .dockerignore
+test_*.py

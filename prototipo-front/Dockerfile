@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
 # Etapa 1: Build da aplicação React
-FROM node:20-alpine AS build
+FROM node:22-alpine AS build
 WORKDIR /app
-COPY package*.json ./
+COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \
-    npm install
+    npm ci --no-audit --no-fund
 COPY . .
 RUN npm run build
 

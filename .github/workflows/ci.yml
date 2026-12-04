@@ -1,0 +1,115 @@
+# Pipeline CI paralela para o AcessiBus (inspirada no padrão astro-romana-v2).
+# Quatro jobs independentes rodam em paralelo e convergem no gate único `checks` exigido na branch main:
+#   1. frontend-checks : lint (ESLint), typecheck (tsc) e build Vite em prototipo-front/
+#   2. backend-checks  : validação de sintaxe Python (py_compile) e scripts bash em deploy/
+#   3. docker-validate : validação do docker-compose.yml e build cacheado do agent/Dockerfile
+#   4. security-audit  : auditoria de dependências de produção do frontend
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: prototipo-front
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: prototipo-front/package-lock.json
+      - run: npm ci
+      - name: Lint (ESLint)
+        run: npm run lint
+      - name: Typecheck & Production Build
+        run: npm run build
+
+  backend-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validar sintaxe Python (agent/)
+        run: |
+          python -m py_compile \
+            agent/main.py \
+            agent/models.py \
+            agent/acessibus/agent.py \
+            agent/modules/runner.py \
+            agent/modules/persistence.py
+      - name: Validar sintaxe dos scripts de deploy (bash -n)
+        run: |
+          bash -n deploy/auto-update.sh
+          bash -n deploy/install-auto-update.sh
+
+  docker-validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Validar docker-compose.yml
+        run: |
+          GOOGLE_MAPS_KEY=dummy GOOGLE_API_KEY=dummy DOMAIN=example.com \
+            docker compose config --quiet
+      - uses: docker/setup-buildx-action@v3
+      - name: Validar build do agent/Dockerfile (com cache GHA)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./agent
+          file: ./agent/Dockerfile
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  security-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: prototipo-front/package-lock.json
+      - name: Auditoria de segurança (dependências de produção)
+        working-directory: prototipo-front
+        run: npm audit --omit=dev --audit-level=high
+
+  # Gate único exigido pelo Ruleset da branch main.
+  checks:
+    if: always()
+    needs:
+      - frontend-checks
+      - backend-checks
+      - docker-validate
+      - security-audit
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verificar se todos os jobs do CI passaram
+        run: |
+          RESULTS="${{ needs.frontend-checks.result }} ${{ needs.backend-checks.result }} ${{ needs.docker-validate.result }} ${{ needs.security-audit.result }}"
+          echo "Resultados dos jobs: $RESULTS"
+          for r in $RESULTS; do
+            if [ "$r" != "success" ]; then
+              echo "CI gate falhou: um ou mais jobs não tiveram sucesso."
+              exit 1
+            fi
+          done
+          echo "Todos os gates de CI passaram."
