@@ -1,7 +1,20 @@
 from fastapi import FastAPI, WebSocket, Request, HTTPException
+from fastapi.responses import FileResponse, RedirectResponse
 import uvicorn
 import asyncio
 from modules import process_text_message, process_audio_stream, inject_mock_gps
+from modules.admin import (
+    require_admin,
+    record_audit,
+    list_audit,
+    get_managed_env_view,
+    save_runtime_env,
+    is_maintenance_mode,
+    get_alert_distances,
+    list_users,
+    add_user,
+    delete_user,
+)
 from models import ChatRequest
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
@@ -88,14 +101,177 @@ async def health():
     from modules.runner import active_audio_sessions
     return {
         "status": "ok",
+        "maintenance": is_maintenance_mode(),
         "active_audio_sessions": len(active_audio_sessions),
         "uptime_sec": int(time.time() - START_TIME),
+        "text_model": os.getenv("TEXT_MODEL", "gemini-2.5-flash"),
+        "audio_model": os.getenv("AUDIO_MODEL", "gemini-3.1-flash-live-preview"),
     }
+
+
+# ============================================================================
+# Painel Administrativo (UI estática em /admin e API protegida em /admin/*)
+# ============================================================================
+ADMIN_UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "admin")
+
+
+@app.get("/admin")
+async def admin_redirect():
+    return RedirectResponse(url="/admin/")
+
+
+@app.get("/admin/")
+async def admin_index():
+    return FileResponse(os.path.join(ADMIN_UI_DIR, "index.html"), media_type="text/html")
+
+
+@app.get("/admin/admin.css")
+async def admin_css():
+    return FileResponse(os.path.join(ADMIN_UI_DIR, "admin.css"), media_type="text/css")
+
+
+@app.get("/admin/admin.js")
+async def admin_js():
+    return FileResponse(os.path.join(ADMIN_UI_DIR, "admin.js"), media_type="application/javascript")
+
+
+@app.get("/admin/overview")
+async def admin_overview(request: Request):
+    require_admin(request)
+    from modules.runner import active_audio_sessions, active_sessions
+    sessions_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sessions")
+    persisted = 0
+    if os.path.isdir(sessions_dir):
+        persisted = sum(1 for f in os.listdir(sessions_dir) if f.endswith(".json") and f != "runtime_env.json")
+
+    return {
+        "ok": True,
+        "uptime_sec": int(time.time() - START_TIME),
+        "maintenance": is_maintenance_mode(),
+        "active_audio_sessions": len(active_audio_sessions),
+        "active_sessions": len(active_sessions),
+        "persisted_sessions": persisted,
+        "users_count": len(list_users()),
+        "text_model": os.getenv("TEXT_MODEL", "gemini-2.5-flash"),
+        "audio_model": os.getenv("AUDIO_MODEL", "gemini-3.1-flash-live-preview"),
+    }
+
+
+@app.get("/admin/env")
+async def admin_get_env(request: Request):
+    require_admin(request)
+    return {"items": get_managed_env_view()}
+
+
+class EnvUpdateRequest(BaseModel):
+    updates: dict[str, str]
+
+
+@app.post("/admin/env")
+async def admin_update_env(request: Request, payload: EnvUpdateRequest):
+    ip = require_admin(request)
+    changed = save_runtime_env(payload.updates)
+    from acessibus.agent import reload_agent_config
+    reloaded = reload_agent_config()
+    record_audit("update-env", ", ".join(f"{k}={v}" for k, v in changed.items()) or "sem alterações", ip)
+    return {"ok": True, "changed": changed, "reloaded": reloaded, "items": get_managed_env_view()}
+
+
+@app.get("/admin/sessions")
+async def admin_sessions(request: Request):
+    require_admin(request)
+    from modules.runner import active_audio_sessions, active_sessions
+    items = []
+    for sid, sess in active_sessions.items():
+        state = sess.state if sess and sess.state else {}
+        items.append({
+            "session_id": sid,
+            "audio_connected": sid in active_audio_sessions,
+            "user_lat": state.get("user_lat"),
+            "user_lng": state.get("user_lng"),
+            "target_lat": state.get("target_lat"),
+            "target_lng": state.get("target_lng"),
+        })
+    return {"sessions": items}
+
+
+class AdminInjectRequest(BaseModel):
+    message: str
+
+
+@app.post("/admin/sessions/{session_id}/inject")
+async def admin_inject_session(request: Request, session_id: str, payload: AdminInjectRequest):
+    ip = require_admin(request)
+    ok = await inject_mock_gps(session_id, payload.message)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Sessão de áudio não encontrada ou inativa.")
+    record_audit("inject-gps", f"{session_id}: {payload.message[:60]}", ip)
+    return {"ok": True}
+
+
+@app.get("/admin/users")
+async def admin_get_users(request: Request):
+    require_admin(request)
+    return {"users": list_users()}
+
+
+class CreateUserRequest(BaseModel):
+    username: str
+    name: str
+    password: str
+
+
+@app.post("/admin/users")
+async def admin_create_user(request: Request, payload: CreateUserRequest):
+    ip = require_admin(request)
+    add_user(payload.username, payload.name, payload.password)
+    record_audit("create-user", payload.username, ip)
+    return {"ok": True, "users": list_users()}
+
+
+@app.delete("/admin/users/{username}")
+async def admin_delete_user(request: Request, username: str):
+    ip = require_admin(request)
+    removed = delete_user(username)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Usuário não encontrado.")
+    record_audit("delete-user", username, ip)
+    return {"ok": True, "users": list_users()}
+
+
+class MaintenanceRequest(BaseModel):
+    enabled: bool
+
+
+@app.post("/admin/maintenance")
+async def admin_maintenance(request: Request, payload: MaintenanceRequest):
+    ip = require_admin(request)
+    save_runtime_env({"MAINTENANCE_MODE": "true" if payload.enabled else "false"})
+    record_audit("maintenance", "on" if payload.enabled else "off", ip)
+    return {"ok": True, "maintenance": is_maintenance_mode()}
+
+
+@app.post("/admin/restart")
+async def admin_restart(request: Request):
+    ip = require_admin(request)
+    record_audit("restart", "Reinício solicitado via painel admin", ip)
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.3, os._exit, 0)
+    return {"ok": True, "restarting": True}
+
+
+@app.get("/admin/audit")
+async def admin_audit(request: Request):
+    require_admin(request)
+    return {"events": list_audit()}
+
 
 @app.post("/chat")
 # Aplica limite de requisições por IP (ex: 5 requisições por minuto) para evitar abusos
 @limiter.limit("5/minute") 
 async def chat(request: Request, payload: ChatRequest):
+    if is_maintenance_mode():
+        raise HTTPException(status_code=503, detail="AcessiBus em manutenção no momento. Tente novamente em instantes.")
     # Redireciona o payload para o processador responsável apenas pelas respostas textuais
     resposta = await process_text_message(payload)
     return {"response": resposta}
@@ -203,12 +379,13 @@ async def update_position(payload: PositionRequest):
             print(f"Erro ao buscar destino persistido em disco: {e}", flush=True)
 
     distancia = haversine(payload.lat, payload.lng, target_lat, target_lng)
-    
-    # Se estiver a menos de 300 metros, avisa o agente
-    if distancia < 300:
+    proximity_meters, arrival_meters = get_alert_distances()
+
+    # Se estiver abaixo da distância configurada, avisa o agente
+    if distancia < proximity_meters:
         msg = f"Estamos chegando perto! Você está a aproximadamente {int(distancia)} metros do destino."
         # Se estiver MUITO perto, muda a mensagem
-        if distancia < 50:
+        if distancia < arrival_meters:
             msg = "Atenção! Você está chegando exatamente agora no ponto de descida."
             
         from modules import inject_mock_gps

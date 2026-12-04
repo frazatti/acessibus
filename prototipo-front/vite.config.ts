@@ -20,6 +20,11 @@ export default defineConfig({
         secure: false,
         rewrite: (path) => path.replace(/^\/api/, '')
       },
+      '/admin': {
+        target: apiTarget.replace(/\/api\/?$/, ''),
+        changeOrigin: true,
+        secure: false
+      },
       '/ws': {
         target: wsTarget,
         secure: false,

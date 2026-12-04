@@ -1,0 +1,414 @@
+const STORAGE_KEY = 'acessibus_admin_token';
+let currentTab = 'overview';
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+function getToken() {
+  return sessionStorage.getItem(STORAGE_KEY) || '';
+}
+
+function setToken(token) {
+  if (token) sessionStorage.setItem(STORAGE_KEY, token);
+  else sessionStorage.removeItem(STORAGE_KEY);
+}
+
+let toastTimer = null;
+function showToast(msg, isError = false) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.style.borderColor = isError ? 'var(--danger)' : 'var(--primary)';
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 3500);
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+function formatUptime(sec) {
+  const s = Number(sec) || 0;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${rem}s`;
+  return `${rem}s`;
+}
+
+async function api(path, options = {}) {
+  const token = getToken();
+  const res = await fetch(`./${path}`, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+      ...(options.headers || {}),
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401) {
+      setToken('');
+      updateAuthVisibility();
+    }
+    throw new Error(data.detail || `Erro HTTP ${res.status}`);
+  }
+  return data;
+}
+
+function updateAuthVisibility() {
+  const hasToken = Boolean(getToken());
+  $('#panel-main').hidden = !hasToken;
+  $('#panel-empty').hidden = hasToken;
+  if (!hasToken) {
+    $('#status-dot').className = 'dot';
+  }
+}
+
+async function renderOverview() {
+  const data = await api('overview');
+  const dot = $('#status-dot');
+  dot.className = data.maintenance ? 'dot maintenance' : 'dot online';
+
+  $('#tab-overview').innerHTML = `
+    <div class="grid">
+      <div class="card">
+        <div class="kpi-label">Status</div>
+        <div class="kpi-value">${data.maintenance ? 'Manutenção' : 'Online'}</div>
+        <div class="kpi-sub">Uptime: ${formatUptime(data.uptime_sec)}</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Chamadas de Voz Ativas</div>
+        <div class="kpi-value">${data.active_audio_sessions}</div>
+        <div class="kpi-sub">Sessões salvas: ${data.persisted_sessions}</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Modelo de Áudio</div>
+        <div class="kpi-value" style="font-size:1.05rem">${escapeHtml(data.audio_model)}</div>
+        <div class="kpi-sub">Texto: ${escapeHtml(data.text_model)}</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Usuários Cadastrados</div>
+        <div class="kpi-value">${data.users_count}</div>
+        <div class="kpi-sub">users.json</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Ações Rápidas do Servidor</h3>
+      <p class="hint">O modo manutenção bloqueia novas mensagens de chat temporariamente. O reinício encerra o processo e o Docker Compose sobe novamente em ~2 segundos.</p>
+      <div class="actions-row">
+        <button id="btn-toggle-maint" class="btn btn-warning" type="button">
+          ${data.maintenance ? 'Desativar Modo Manutenção' : 'Ativar Modo Manutenção'}
+        </button>
+        <button id="btn-restart-srv" class="btn btn-danger" type="button">Reiniciar Backend</button>
+      </div>
+    </div>
+  `;
+
+  $('#btn-toggle-maint').onclick = async () => {
+    try {
+      await api('maintenance', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: !data.maintenance }),
+      });
+      showToast(`Modo manutenção ${!data.maintenance ? 'ativado' : 'desativado'}.`);
+      await renderOverview();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  };
+
+  $('#btn-restart-srv').onclick = async () => {
+    if (!confirm('Reiniciar o backend agora? Chamadas de voz abertas serão desconectadas.')) return;
+    try {
+      await api('restart', { method: 'POST' });
+      showToast('Backend reiniciando... aguardando reconexão.');
+      setTimeout(() => loadCurrentTab(), 3000);
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  };
+}
+
+async function renderEnv() {
+  const data = await api('env');
+  const fieldsHtml = data.items.map((item) => `
+    <div class="field">
+      <label for="env-${escapeHtml(item.key)}">
+        <span>${escapeHtml(item.label)}</span>
+        <code>${escapeHtml(item.key)}</code>
+      </label>
+      <input
+        id="env-${escapeHtml(item.key)}"
+        name="${escapeHtml(item.key)}"
+        type="${item.secret ? 'password' : 'text'}"
+        value="${item.secret ? '' : escapeHtml(item.value)}"
+        placeholder="${item.secret ? (item.configured ? `Atual: ${escapeHtml(item.value)} (deixe vazio para manter)` : 'Não configurada') : ''}"
+        autocomplete="off"
+      >
+    </div>
+  `).join('');
+
+  $('#tab-env').innerHTML = `
+    <div class="card">
+      <h3>Variáveis de Ambiente em Tempo Real</h3>
+      <p class="hint">As alterações são aplicadas imediatamente nos agentes (modelos e Google Maps) e persistidas no volume <code>sessions/runtime_env.json</code>. Chaves secretas deixadas em branco permanecem inalteradas.</p>
+      <form id="env-form" class="form-grid">
+        ${fieldsHtml}
+        <div class="actions-row">
+          <button type="submit" class="btn btn-primary">Salvar e Aplicar Agora</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  $('#env-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const formData = new FormData(e.target);
+    const updates = {};
+    for (const [k, v] of formData.entries()) {
+      updates[k] = String(v);
+    }
+    try {
+      const res = await api('env', {
+        method: 'POST',
+        body: JSON.stringify({ updates }),
+      });
+      const count = Object.keys(res.changed || {}).length;
+      showToast(count > 0 ? `${count} variável(is) atualizada(s) e recarregada(s)!` : 'Nenhuma variável alterada.');
+      await renderEnv();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  };
+}
+
+async function renderSessions() {
+  const data = await api('sessions');
+  const rows = data.sessions.length
+    ? data.sessions.map((s) => `
+        <tr>
+          <td><code>${escapeHtml(s.session_id)}</code></td>
+          <td><span class="badge ${s.audio_connected ? 'ok' : ''}">${s.audio_connected ? 'Áudio Live' : 'Inativa'}</span></td>
+          <td>${s.user_lat != null ? `${Number(s.user_lat).toFixed(5)}, ${Number(s.user_lng).toFixed(5)}` : '—'}</td>
+          <td>${s.target_lat != null ? `${Number(s.target_lat).toFixed(5)}, ${Number(s.target_lng).toFixed(5)}` : '—'}</td>
+          <td>
+            <button class="btn btn-inject" data-sid="${escapeHtml(s.session_id)}" type="button">Enviar Alerta GPS</button>
+          </td>
+        </tr>
+      `).join('')
+    : `<tr><td colspan="5" style="color:var(--muted);text-align:center;">Nenhuma sessão de voz ativa no momento.</td></tr>`;
+
+  $('#tab-sessions').innerHTML = `
+    <div class="card">
+      <h3>Sessões de Voz em Tempo Real</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Session ID</th>
+              <th>Status</th>
+              <th>GPS Usuário</th>
+              <th>Destino</th>
+              <th>Ação</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  $$('.btn-inject').forEach((btn) => {
+    btn.onclick = async () => {
+      const sid = btn.dataset.sid;
+      const msg = prompt(`Mensagem de aproximação para a sessão ${sid}:`, 'Atenção! Você está a cerca de 150 metros do seu ponto de descida.');
+      if (!msg) return;
+      try {
+        await api(`sessions/${encodeURIComponent(sid)}/inject`, {
+          method: 'POST',
+          body: JSON.stringify({ message: msg }),
+        });
+        showToast(`Alerta enviado para ${sid}.`);
+      } catch (e) {
+        showToast(e.message, true);
+      }
+    };
+  });
+}
+
+async function renderUsers() {
+  const data = await api('users');
+  const rows = data.users.map((u) => `
+    <tr>
+      <td><code>${escapeHtml(u.username)}</code></td>
+      <td>${escapeHtml(u.name)}</td>
+      <td>
+        <button class="btn btn-danger btn-del-user" data-user="${escapeHtml(u.username)}" type="button">Remover</button>
+      </td>
+    </tr>
+  `).join('');
+
+  $('#tab-users').innerHTML = `
+    <div class="card" style="margin-bottom:1.25rem;">
+      <h3>Adicionar Usuário</h3>
+      <form id="user-form" class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr));align-items:end;">
+        <div class="field">
+          <label for="u-username">Usuário</label>
+          <input id="u-username" name="username" required minlength="2" placeholder="ex: joao">
+        </div>
+        <div class="field">
+          <label for="u-name">Nome</label>
+          <input id="u-name" name="name" required minlength="2" placeholder="ex: João Silva">
+        </div>
+        <div class="field">
+          <label for="u-pass">Senha</label>
+          <input id="u-pass" name="password" type="password" required minlength="4" placeholder="Mín. 4 caracteres">
+        </div>
+        <button type="submit" class="btn btn-primary">Criar Usuário</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <h3>Usuários Cadastrados (${data.users.length})</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Username</th><th>Nome</th><th>Ação</th></tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  $('#user-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api('users', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: fd.get('username'),
+          name: fd.get('name'),
+          password: fd.get('password'),
+        }),
+      });
+      showToast('Usuário criado com sucesso.');
+      await renderUsers();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  };
+
+  $$('.btn-del-user').forEach((btn) => {
+    btn.onclick = async () => {
+      const username = btn.dataset.user;
+      if (!confirm(`Remover o usuário "${username}"?`)) return;
+      try {
+        await api(`users/${encodeURIComponent(username)}`, { method: 'DELETE' });
+        showToast(`Usuário "${username}" removido.`);
+        await renderUsers();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
+  });
+}
+
+async function renderAudit() {
+  const data = await api('audit');
+  const rows = data.events.length
+    ? data.events.map((ev) => `
+        <tr>
+          <td>${new Date(ev.ts * 1000).toLocaleString('pt-BR')}</td>
+          <td><span class="badge">${escapeHtml(ev.action)}</span></td>
+          <td>${escapeHtml(ev.detail)}</td>
+          <td><code>${escapeHtml(ev.ip)}</code></td>
+        </tr>
+      `).join('')
+    : `<tr><td colspan="4" style="color:var(--muted);text-align:center;">Nenhum evento registrado nesta execução.</td></tr>`;
+
+  $('#tab-audit').innerHTML = `
+    <div class="card">
+      <h3>Log de Auditoria Administrativa</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Data/Hora</th><th>Ação</th><th>Detalhe</th><th>IP</th></tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+async function loadCurrentTab() {
+  if (!getToken()) {
+    updateAuthVisibility();
+    return;
+  }
+  try {
+    if (currentTab === 'overview') await renderOverview();
+    else if (currentTab === 'env') await renderEnv();
+    else if (currentTab === 'sessions') await renderSessions();
+    else if (currentTab === 'users') await renderUsers();
+    else if (currentTab === 'audit') await renderAudit();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function openTokenDialog() {
+  $('#input-token').value = getToken();
+  $('#token-dialog').showModal();
+}
+
+$('#btn-token').onclick = openTokenDialog;
+$('#btn-open-auth').onclick = openTokenDialog;
+$('#btn-cancel-token').onclick = () => $('#token-dialog').close();
+$('#btn-clear-token').onclick = () => {
+  setToken('');
+  $('#token-dialog').close();
+  updateAuthVisibility();
+  showToast('Token removido da sessão.');
+};
+
+$('#token-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const token = $('#input-token').value.trim();
+  setToken(token);
+  $('#token-dialog').close();
+  updateAuthVisibility();
+  await loadCurrentTab();
+};
+
+$('#btn-refresh').onclick = () => loadCurrentTab();
+
+$$('.tab').forEach((tabBtn) => {
+  tabBtn.onclick = () => {
+    currentTab = tabBtn.dataset.tab;
+    $$('.tab').forEach((b) => {
+      const active = b === tabBtn;
+      b.classList.toggle('is-active', active);
+      b.setAttribute('aria-selected', String(active));
+    });
+    $$('.tab-pane').forEach((pane) => {
+      pane.classList.toggle('is-active', pane.id === `tab-${currentTab}`);
+    });
+    loadCurrentTab();
+  };
+});
+
+updateAuthVisibility();
+if (getToken()) {
+  loadCurrentTab();
+}

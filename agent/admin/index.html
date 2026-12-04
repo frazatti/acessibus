@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AcessiBus · Painel Admin</title>
+  <link rel="stylesheet" href="./admin.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="status-dot" aria-hidden="true"></span>
+      <div>
+        <span class="eyebrow">Mission Control · Telemetria &amp; Configuração</span>
+        <h1>AcessiBus · Painel Admin</h1>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button id="btn-token" class="btn btn-primary" type="button">Configurar Token</button>
+      <button id="btn-refresh" class="btn" type="button">Atualizar ↻</button>
+    </div>
+  </header>
+
+  <main id="panel-main" class="panel-main" hidden>
+    <nav class="tabs" role="tablist" aria-label="Seções administrativas">
+      <button class="tab is-active" data-tab="overview" role="tab" aria-selected="true">Visão Geral</button>
+      <button class="tab" data-tab="env" role="tab" aria-selected="false">Variáveis de Ambiente</button>
+      <button class="tab" data-tab="sessions" role="tab" aria-selected="false">Sessões Ativas</button>
+      <button class="tab" data-tab="users" role="tab" aria-selected="false">Usuários</button>
+      <button class="tab" data-tab="audit" role="tab" aria-selected="false">Auditoria</button>
+    </nav>
+
+    <section id="tab-overview" class="tab-pane is-active"></section>
+    <section id="tab-env" class="tab-pane"></section>
+    <section id="tab-sessions" class="tab-pane"></section>
+    <section id="tab-users" class="tab-pane"></section>
+    <section id="tab-audit" class="tab-pane"></section>
+  </main>
+
+  <section id="panel-empty" class="panel-empty">
+    <div class="empty-card">
+      <h2>Autenticação Administrativa</h2>
+      <p>Informe o <code>ADMIN_TOKEN</code> configurado no servidor para gerenciar variáveis de ambiente, sessões de voz, usuários e manutenção.</p>
+      <button id="btn-open-auth" class="btn btn-primary" type="button">Inserir ADMIN_TOKEN</button>
+    </div>
+  </section>
+
+  <dialog id="token-dialog" class="modal">
+    <form id="token-form" method="dialog">
+      <h2>Conectar ao Servidor</h2>
+      <label>
+        <span>ADMIN_TOKEN (salvo apenas na sessão do navegador)</span>
+        <input id="input-token" type="password" placeholder="Cole o ADMIN_TOKEN (mín. 16 caracteres)" required minlength="16" autocomplete="off">
+      </label>
+      <div class="modal-actions">
+        <button type="button" id="btn-clear-token" class="btn btn-danger">Sair / Limpar</button>
+        <button type="button" id="btn-cancel-token" class="btn">Cancelar</button>
+        <button type="submit" class="btn btn-primary">Conectar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="./admin.js"></script>
+</body>
+</html>

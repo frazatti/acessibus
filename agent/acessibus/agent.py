@@ -8,6 +8,12 @@ import os
 # find_dotenv() busca o arquivo .env navegando para as pastas pais até a raiz
 load_dotenv(find_dotenv())
 
+# Carrega eventuais overrides persistidos pelo painel admin (sessions/runtime_env.json)
+try:
+    from modules.admin import load_runtime_env
+    load_runtime_env()
+except Exception:
+    pass
 
 API_MAPS = os.getenv('GOOGLE_MAPS_KEY')
 TEXT_MODEL = os.getenv('TEXT_MODEL', 'gemini-2.5-flash')
@@ -161,6 +167,28 @@ acessiBusTextAgent = Agent(
     tools=[obterLocalizacaoAtual, buscarHorarios, buscarPlaceId]
 )
 
+
+def reload_agent_config() -> dict:
+    """Recarrega modelos e cliente Google Maps em memória após alteração via painel admin."""
+    global gmaps, TEXT_MODEL, AUDIO_MODEL, API_MAPS
+    new_text_model = os.getenv("TEXT_MODEL", "gemini-2.5-flash")
+    new_audio_model = os.getenv("AUDIO_MODEL", "gemini-3.1-flash-live-preview")
+    new_maps_key = os.getenv("GOOGLE_MAPS_KEY", API_MAPS)
+
+    TEXT_MODEL = new_text_model
+    AUDIO_MODEL = new_audio_model
+    acessiBusTextAgent.model = new_text_model
+    acessiBusAudioAgent.model = new_audio_model
+
+    if new_maps_key and new_maps_key != API_MAPS:
+        API_MAPS = new_maps_key
+        gmaps = googlemaps.Client(key=API_MAPS)
+
+    return {
+        "text_model": TEXT_MODEL,
+        "audio_model": AUDIO_MODEL,
+    }
+
 acessiBusAudioAgent = Agent(
     name='acessibus_audio',
     # Utilizamos o modelo Live para garantir baixa latência e compatibilidade com o google-adk
@@ -193,6 +221,28 @@ acessiBusAudioAgent = Agent(
     """,
     tools=[obterLocalizacaoAtual, buscarHorarios, buscarPlaceId]
 )
+
+
+def reload_agent_config() -> dict:
+    """Recarrega modelos e cliente Google Maps em memória após alteração via painel admin."""
+    global gmaps, TEXT_MODEL, AUDIO_MODEL, API_MAPS
+    new_text_model = os.getenv("TEXT_MODEL", "gemini-2.5-flash")
+    new_audio_model = os.getenv("AUDIO_MODEL", "gemini-3.1-flash-live-preview")
+    new_maps_key = os.getenv("GOOGLE_MAPS_KEY", API_MAPS)
+
+    TEXT_MODEL = new_text_model
+    AUDIO_MODEL = new_audio_model
+    acessiBusTextAgent.model = new_text_model
+    acessiBusAudioAgent.model = new_audio_model
+
+    if new_maps_key and new_maps_key != API_MAPS:
+        API_MAPS = new_maps_key
+        gmaps = googlemaps.Client(key=API_MAPS)
+
+    return {
+        "text_model": TEXT_MODEL,
+        "audio_model": AUDIO_MODEL,
+    }
 
 if __name__ == "__main__":
     origem = "Estrada Maria Dolores Piaia Lorato 2500"

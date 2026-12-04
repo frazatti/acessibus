@@ -52,6 +52,7 @@ jobs:
             agent/main.py \
             agent/models.py \
             agent/acessibus/agent.py \
+            agent/modules/admin.py \
             agent/modules/runner.py \
             agent/modules/persistence.py
       - name: Validar sintaxe dos scripts de deploy (bash -n)
