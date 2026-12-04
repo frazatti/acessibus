@@ -77,8 +77,10 @@ if [ "$before" != "$target" ]; then
 
   # Decide a ação mínima necessária para evitar rebuilds lentos
   new_action="none"
-  if echo "$changed_files" | grep -Eq '^(agent/Dockerfile|agent/requirements\.txt|docker-compose\.yml)$'; then
+  if echo "$changed_files" | grep -Eq '^(agent/Dockerfile|agent/requirements\.txt)$'; then
     new_action="rebuild"
+  elif echo "$changed_files" | grep -q '^docker-compose\.yml$'; then
+    new_action="recreate"
   elif echo "$changed_files" | grep -q '^agent/'; then
     new_action="restart-backend"
   fi
@@ -91,9 +93,11 @@ if [ "$before" != "$target" ]; then
     fi
   fi
 
-  # Se já havia um rebuild pendente, preserva a ação mais forte
+  # Se já havia uma ação pendente mais forte, preserva
   if [ "$action" = "rebuild" ] || [ "$new_action" = "rebuild" ]; then
     action="rebuild"
+  elif [ "$action" = "recreate" ] || [ "$new_action" = "recreate" ]; then
+    action="recreate"
   elif [ "$new_action" != "none" ]; then
     action="$new_action"
   fi
@@ -135,6 +139,9 @@ case "$action" in
   rebuild)
     docker compose -f "$APP_DIR/docker-compose.yml" up -d --build --remove-orphans
     docker image prune -f >/dev/null 2>&1 || true
+    ;;
+  recreate)
+    docker compose -f "$APP_DIR/docker-compose.yml" up -d --remove-orphans
     ;;
   restart-backend)
     docker compose -f "$APP_DIR/docker-compose.yml" restart backend
