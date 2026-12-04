@@ -11,6 +11,7 @@ from typing import Optional
 from fastapi import WebSocket, WebSocketDisconnect
 from google.adk.agents.live_request_queue import LiveRequestQueue
 import asyncio
+import json
 
 active_audio_sessions = {}
 active_sessions = {}
@@ -27,6 +28,11 @@ async def process_text_message(data: ChatRequest, isAudio: Optional[bool] = Fals
     
     # Extrai o cognitivo do agente (é como se fosse a "memória de trabalho" da conversa)
     initial_state = saved_data.get("state", {}) if isinstance(saved_data, dict) else {}
+
+    # Atualiza a localização real do usuário no estado da sessão, se enviada pelo frontend
+    if data.lat is not None and data.lng is not None and not (data.lat == 0 and data.lng == 0):
+        initial_state["user_lat"] = data.lat
+        initial_state["user_lng"] = data.lng
 
     # 2. Cria a sessão com o estado inicial
     session = await local_service.create_session(
@@ -92,12 +98,23 @@ async def process_text_message(data: ChatRequest, isAudio: Optional[bool] = Fals
 
     return full_response
 
-async def process_audio_stream(websocket: WebSocket, userID: str, sessionID: str):
+async def process_audio_stream(
+    websocket: WebSocket,
+    userID: str,
+    sessionID: str,
+    lat: Optional[float] = None,
+    lng: Optional[float] = None,
+):
     await websocket.accept()
     local_service = InMemorySessionService()
     
     saved_data = load_session_history(userID, sessionID)
     initial_state = saved_data.get("state", {}) if isinstance(saved_data, dict) else {}
+
+    if lat is not None and lng is not None and not (lat == 0 and lng == 0):
+        initial_state["user_lat"] = lat
+        initial_state["user_lng"] = lng
+        print(f"Sessão de áudio iniciada com GPS real: ({lat}, {lng})", flush=True)
 
     session = await local_service.create_session(
         app_name=APP_NAME,
@@ -138,6 +155,18 @@ async def process_audio_stream(websocket: WebSocket, userID: str, sessionID: str
                     elif text_cmd == "END":
                         print("Recebido sinal END: Finalizando atividade do usuário", flush=True)
                         queue.send_activity_end()
+                    elif text_cmd.startswith("{"):
+                        try:
+                            payload = json.loads(text_cmd)
+                            if payload.get("type") == "LOCATION":
+                                loc_lat = payload.get("lat")
+                                loc_lng = payload.get("lng")
+                                if loc_lat is not None and loc_lng is not None and not (loc_lat == 0 and loc_lng == 0):
+                                    session.state["user_lat"] = float(loc_lat)
+                                    session.state["user_lng"] = float(loc_lng)
+                                    print(f"GPS atualizado via WS: ({loc_lat}, {loc_lng})", flush=True)
+                        except Exception as parse_err:
+                            print(f"Erro ao processar mensagem JSON do WS: {parse_err}", flush=True)
         except WebSocketDisconnect:
             pass
         except Exception as e:

@@ -151,6 +151,9 @@ class PositionRequest(BaseModel):
 
 @app.post("/update-position")
 async def update_position(payload: PositionRequest):
+    if payload.lat == 0 and payload.lng == 0:
+        return {"status": "ignored", "detail": "Coordenadas GPS ainda não disponíveis."}
+
     # Tenta obter as coordenadas finais reais do destino da sessão ativa
     target_lat = payload.targetLat
     target_lng = payload.targetLng
@@ -161,8 +164,10 @@ async def update_position(payload: PositionRequest):
     try:
         from modules.runner import active_sessions
         active_session = active_sessions.get(payload.sessionID)
-        if active_session and active_session.state:
+        if active_session and active_session.state is not None:
             state = active_session.state
+            state["user_lat"] = payload.lat
+            state["user_lng"] = payload.lng
             if "target_lat" in state and "target_lng" in state:
                 target_lat = state["target_lat"]
                 target_lng = state["target_lng"]
@@ -202,8 +207,14 @@ async def update_position(payload: PositionRequest):
 
 # Rota WebSocket nativa dedicada exclusivamente a manter um canal contínuo de áudio (Live Stream)
 @app.websocket("/ws/chat/{userID}/{sessionID}")
-async def websocket_chat(websocket: WebSocket, userID: str, sessionID: str):
-    await process_audio_stream(websocket, userID, sessionID)
+async def websocket_chat(
+    websocket: WebSocket,
+    userID: str,
+    sessionID: str,
+    lat: Optional[float] = None,
+    lng: Optional[float] = None,
+):
+    await process_audio_stream(websocket, userID, sessionID, lat=lat, lng=lng)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0")

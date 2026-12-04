@@ -2,6 +2,9 @@ import { defineConfig } from 'vite'
 import react, { reactCompilerPreset } from '@vitejs/plugin-react'
 import babel from '@rolldown/plugin-babel'
 
+const apiTarget = process.env.VITE_API_TARGET || 'https://acessibus.org/api'
+const wsTarget = process.env.VITE_WS_TARGET || 'wss://acessibus.org'
+
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [
@@ -9,15 +12,16 @@ export default defineConfig({
     babel({ presets: [reactCompilerPreset()] })
   ],
   server: {
+    host: true,
     proxy: {
       '/api': {
-        target: 'https://acessibus.org/api',
+        target: apiTarget,
         changeOrigin: true,
         secure: false,
         rewrite: (path) => path.replace(/^\/api/, '')
       },
       '/ws': {
-        target: 'wss://acessibus.org',
+        target: wsTarget,
         secure: false,
         ws: true
       }

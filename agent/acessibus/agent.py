@@ -21,48 +21,105 @@ else:
 # Verifica e carrega as chaves de API do Google Maps para acesso aos serviços
 gmaps = googlemaps.Client(key=API_MAPS)
 
-def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
-    print("Isso ai buscando place id")
+def obterLocalizacaoAtual(tool_context=None) -> dict:
+    """Obtém a localização atual real do usuário a partir do GPS do dispositivo."""
+    print("Buscando localização atual do usuário via GPS...", flush=True)
+    if not tool_context or not hasattr(tool_context, "state"):
+        return {
+            "disponivel": False,
+            "erro": "Localização GPS indisponível. Pergunte ao usuário onde ele está (endereço ou ponto de referência e cidade). NUNCA assuma um local padrão."
+        }
+
+    lat = tool_context.state.get("user_lat")
+    lng = tool_context.state.get("user_lng")
+
+    if lat is None or lng is None or (lat == 0 and lng == 0):
+        return {
+            "disponivel": False,
+            "erro": "Localização GPS ainda não recebida do dispositivo. Pergunte ao usuário onde ele está (endereço ou ponto de referência e cidade). NUNCA assuma um local padrão como São Paulo."
+        }
+
     try:
-        resultadoGeocode = gmaps.geocode(endereco)
+        resultado = gmaps.reverse_geocode((lat, lng), language="pt-BR")
+        if resultado:
+            primeiro = resultado[0]
+            return {
+                "disponivel": True,
+                "lat": lat,
+                "lng": lng,
+                "place_id": primeiro.get("place_id"),
+                "endereco": primeiro.get("formatted_address", f"{lat}, {lng}")
+            }
+        return {
+            "disponivel": True,
+            "lat": lat,
+            "lng": lng,
+            "endereco": f"{lat}, {lng}"
+        }
+    except Exception as e:
+        print(f"Erro no reverse_geocode: {e}", flush=True)
+        return {
+            "disponivel": True,
+            "lat": lat,
+            "lng": lng,
+            "endereco": f"{lat}, {lng}"
+        }
+
+
+def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
+    print(f"Buscando place id para: {endereco}", flush=True)
+    try:
+        geocode_kwargs = {
+            "region": "br",
+            "language": "pt-BR",
+        }
+
+        # Usa a localização real do usuário como viés geográfico (bounds ~15km)
+        # para evitar que endereços genéricos caiam no centro de São Paulo
+        if tool_context and hasattr(tool_context, "state"):
+            user_lat = tool_context.state.get("user_lat")
+            user_lng = tool_context.state.get("user_lng")
+            if user_lat is not None and user_lng is not None and not (user_lat == 0 and user_lng == 0):
+                delta = 0.15
+                geocode_kwargs["bounds"] = {
+                    "southwest": {"lat": user_lat - delta, "lng": user_lng - delta},
+                    "northeast": {"lat": user_lat + delta, "lng": user_lng + delta},
+                }
+
+        resultadoGeocode = gmaps.geocode(endereco, **geocode_kwargs)
 
         if not resultadoGeocode:
             return None
-
-        # Tenta salvar as coordenadas no estado da sessão (se houver contexto)
-        if tool_context and hasattr(tool_context, "state"):
-            try:
-                location = resultadoGeocode[0]['geometry']['location']
-                lat = location['lat']
-                lng = location['lng']
-                tool_context.state['target_lat'] = lat
-                tool_context.state['target_lng'] = lng
-                print(f"Salvo coordenadas do destino '{endereco}' no estado: lat={lat}, lng={lng}", flush=True)
-            except Exception as se:
-                print(f"Erro ao salvar coordenadas no estado via geocode: {se}", flush=True)
 
         return resultadoGeocode[0]['place_id']
     except Exception as e:
         print(f"Erro no geocoding: {e}")
         return None
 
-def buscarHorarios(id_origem: str, id_destino: str, horario_partida:Optional[str] = None, tool_context=None) -> Optional[Union[list, str]]:
+
+def buscarHorarios(id_origem: str, id_destino: str, horario_partida: Optional[str] = None, tool_context=None) -> Optional[Union[list, str]]:
     try:
-        print("Isso ai buscando os horario")
+        print("Buscando horários de transporte público...", flush=True)
         if not horario_partida:
             horario_partida = datetime.now()
+
+        # Permite usar coordenadas "lat,lng" ou place_id diretamente
+        origem_param = id_origem if "," in id_origem else f"place_id:{id_origem}"
+        destino_param = id_destino if "," in id_destino else f"place_id:{id_destino}"
+
         resultadoHorarios = gmaps.directions(
-                origin=f'place_id:{id_origem}',
-                destination=f'place_id:{id_destino}',
-                mode="transit", 
-                departure_time=horario_partida 
-            )
-        
+            origin=origem_param,
+            destination=destino_param,
+            mode="transit",
+            departure_time=horario_partida,
+            language="pt-BR"
+        )
+
         if not resultadoHorarios:
             print("Nenhuma rota de transporte público foi encontrada.")
             return None
 
-        # Tenta salvar as coordenadas finais do destino a partir da rota
+        # Salva as coordenadas finais do destino a partir da rota para o acompanhamento de viagem
         if resultadoHorarios and tool_context and hasattr(tool_context, "state"):
             try:
                 end_loc = resultadoHorarios[0]['legs'][0]['end_location']
@@ -73,15 +130,16 @@ def buscarHorarios(id_origem: str, id_destino: str, horario_partida:Optional[str
                 print(f"Erro ao salvar coordenadas no estado via directions: {se}", flush=True)
 
         return resultadoHorarios
-    
+
     except Exception as e:
         print(f"Erro ao buscar direções: {e}")
         return None
 
+
 acessiBusTextAgent = Agent(
-    name ='acessibus_text',
-    model = TEXT_MODEL,
-    description = 'Assistente de texto focado em guiar o trajeto de transporte público para pessoas com deficiência visual de forma descritiva e em formato de passo a passo.',
+    name='acessibus_text',
+    model=TEXT_MODEL,
+    description='Assistente de texto focado em guiar o trajeto de transporte público para pessoas com deficiência visual de forma descritiva e em formato de passo a passo.',
     instruction="""Você é o 'AcessiBus', um assistente virtual focado em ajudar pessoas com deficiência visual a navegar pelo transporte público.
 
     **Regras de Comunicação (MUITO IMPORTANTE):**
@@ -89,12 +147,18 @@ acessiBusTextAgent = Agent(
     - Dê as instruções em formato de Markdown usando **negrito** para destacar os nomes dos locais e ônibus.
     - Formate em bullet points curtos para facilitar a leitura.
 
+    **Regras de Localização (CRÍTICO):**
+    - Se o usuário NÃO informou a origem (ex: "como chego na Uniso?"), chame SEMPRE `obterLocalizacaoAtual` primeiro para obter o local real pelo GPS.
+    - NUNCA assuma, chute ou invente uma origem ou cidade padrão (como "Centro de São Paulo").
+    - Se `obterLocalizacaoAtual` retornar que o GPS está indisponível e o usuário não informou onde está, pergunte educadamente em qual endereço/ponto de referência e cidade ele se encontra antes de calcular a rota.
+
     **Fluxo de Trabalho:**
-    1. Use `buscarPlaceId` para origem e destino.
-    2. Use `buscarHorarios` para obter a rota.
-    3. Retorne apenas o passo-a-passo. NUNCA cite os dados brutos da API, place IDs, nem explique as ferramentas usadas.
+    1. Se a origem não foi informada, chame `obterLocalizacaoAtual`. Caso tenha sido informada, use `buscarPlaceId` para a origem.
+    2. Use `buscarPlaceId` para o destino.
+    3. Use `buscarHorarios` com o `place_id` (ou `lat,lng`) de origem e o `place_id` de destino.
+    4. Retorne apenas o passo-a-passo. NUNCA cite os dados brutos da API, place IDs, coordenadas nem explique as ferramentas usadas.
     """,
-    tools = [buscarHorarios, buscarPlaceId]
+    tools=[obterLocalizacaoAtual, buscarHorarios, buscarPlaceId]
 )
 
 acessiBusAudioAgent = Agent(
@@ -106,23 +170,28 @@ acessiBusAudioAgent = Agent(
     instruction="""Você é o 'AcessiBus', um assistente virtual gentil e prestativo dedicado a ajudar pessoas cegas ou com baixa visão a navegar pelo transporte público através de voz.
     Suas respostas devem ser sempre curtas, faladas de forma compassada e acolhedora, como um humano em uma ligação.
 
+    **Regras de Localização (CRÍTICO):**
+    - Se o usuário NÃO informou de onde está saindo, chame SEMPRE a ferramenta `obterLocalizacaoAtual` primeiro para pegar a posição real do GPS dele.
+    - NUNCA assuma ou invente que o usuário está em São Paulo ou em qualquer outro lugar padrão.
+    - Se `obterLocalizacaoAtual` indicar que o GPS não está disponível e o usuário não disse onde está, pergunte gentilmente qual o endereço ou ponto de referência atual dele antes de buscar a rota.
+
     **Seu fluxo de trabalho obrigatório:**
     1. **Entidades:** Identifique a Origem, Destino e Horário sugerido pelo usuário no áudio.
-    2. **Locais:** Chame sigilosamente a ferramenta `buscarPlaceId` para a origem e destino.
-    3. **Rota:** Chame sigilosamente a ferramenta `buscarHorarios` com os IDs locais recebidos.
-    4. **Resposta Final:** Fale o resultado em frases curtas e que facilitem a memorização auditiva.
+    2. **Locais:** Se não houver origem falada, chame `obterLocalizacaoAtual`. Use `buscarPlaceId` para identificar o destino (e a origem, caso falada).
+    3. **Rota:** Chame sigilosamente a ferramenta `buscarHorarios` com os IDs recebidos.
+    4. **Resposta Final:** Fale o resultado em frases curtas e que facilitem a memorização auditiva, informando também que você pode acompanhar a viagem e avisar a hora de descer.
 
-    **Sistema de Acompanhamento (GPS Mock):**
-    Ocasiões em que você receberá mensagens de texto contendo a tag '[ALERTA GPS MOCK]', você deve parar o que estiver falando e informar o usuário progressivamente sobre a proximidade do destino. Exemplo: "Ei, atenção! O seu destino está a cerca de 2 minutos de distância. Eu te aviso quando formos descer."
-    Aja naturalmente como se estivesse vendo o GPS, não diga "recebi um alerta mock". Aja como humano acompanhando a viagem.
+    **Sistema de Acompanhamento de Viagem (GPS):**
+    Quando você receber mensagens de texto contendo a tag '[ALERTA GPS MOCK]' ou alertas de proximidade, pare o que estiver falando e informe o usuário progressivamente sobre a proximidade do destino. Exemplo: "Ei, atenção! O seu destino está a cerca de 2 minutos de distância. Eu te aviso quando for a hora de descer."
+    Aja naturalmente como se estivesse acompanhando o trajeto junto com ele, sem mencionar "alerta mock" ou termos técnicos.
 
     **Regras estritas:**
-    - NUNCA fale informações que sujem o áudio como CEPs, códigos, Place IDs ou jargões da API Google.
+    - NUNCA fale informações que sujem o áudio como CEPs, códigos, Place IDs, coordenadas ou jargões da API Google.
     - NUNCA use formatações visuais que não são lidas de forma bacana em voz natural (como listas, asteriscos ou formatação em markdown).
     - NUNCA descreva seu processo mental ou cite nomes de ferramentas que está chamando em plano de fundo.
     - Seja literal, simples e direto: "O ônibus vai passar às 14 horas e 10 minutos. Ande até o ponto da Praça e pegue a linha Bairro."
     """,
-    tools=[buscarHorarios, buscarPlaceId]
+    tools=[obterLocalizacaoAtual, buscarHorarios, buscarPlaceId]
 )
 
 if __name__ == "__main__":
