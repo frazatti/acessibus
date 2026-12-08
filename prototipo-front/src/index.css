@@ -167,6 +167,12 @@ a:focus-visible {
   background-color: var(--bg-color);
 }
 
+.gps-badge.warning {
+  background-color: var(--mic-muted-bg);
+  color: var(--mic-muted-text);
+  border-color: var(--text-color);
+}
+
 .header-actions {
   display: flex;
   gap: 10px;

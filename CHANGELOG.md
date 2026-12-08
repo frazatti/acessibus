@@ -4,6 +4,11 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.1.1] - 2026-12-07
+
+### Added
+- Aviso de baixa precisão de GPS (`GPS com precisão baixa` em alto contraste com `role="status"` quando `accuracy > 50 m`, mantendo os metros exatos nas configurações) e envio de `accuracy` para o backend, permitindo que `obterLocalizacaoAtual` oriente o agente a confirmar o endereço com o passageiro quando a precisão estiver acima de `80 m`.
+
 ## [1.1.0] - 2026-12-07
 
 ### Added

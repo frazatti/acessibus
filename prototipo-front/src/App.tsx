@@ -142,7 +142,11 @@ export default function App() {
               : currentPosRef.current.gpsHeading;
 
           setHasGpsFix(true);
-          setGpsStatus(accuracy !== null ? `GPS ativo (±${Math.round(accuracy)} m)` : "GPS ativo");
+          setGpsStatus(
+            accuracy !== null
+              ? (accuracy > 50 ? `GPS com precisão baixa (±${Math.round(accuracy)} m)` : `GPS ativo (±${Math.round(accuracy)} m)`)
+              : "GPS ativo"
+          );
           setCurrentPos(curr => {
             const next = { ...curr, lat, lng, accuracy };
             currentPosRef.current = { ...next, gpsHeading, updatedAt: now, hasFix: true };
@@ -157,6 +161,7 @@ export default function App() {
               lng,
               heading: currentPosRef.current.heading,
               gpsHeading,
+              accuracy,
             }));
           }
         };
@@ -217,6 +222,7 @@ export default function App() {
           lng: pos.lng,
           heading: pos.heading,
           gpsHeading: pos.gpsHeading,
+          accuracy: pos.accuracy,
         };
         if (target.custom) {
           body.targetLat = target.lat;
@@ -315,7 +321,8 @@ export default function App() {
       const wsHost = window.location.host;
 
       const pos = currentPosRef.current;
-      const gpsQuery = pos.hasFix ? `?lat=${encodeURIComponent(pos.lat)}&lng=${encodeURIComponent(pos.lng)}` : '';
+      const accParam = pos.accuracy !== null ? `&accuracy=${encodeURIComponent(Math.round(pos.accuracy))}` : '';
+      const gpsQuery = pos.hasFix ? `?lat=${encodeURIComponent(pos.lat)}&lng=${encodeURIComponent(pos.lng)}${accParam}` : '';
       wsRef.current = new WebSocket(`${protocol}//${wsHost}/ws/chat/${credentials.userId}/${credentials.sessionId}${gpsQuery}`);
 
       wsRef.current.onopen = async () => {
@@ -331,7 +338,10 @@ export default function App() {
           wsRef.current?.send(JSON.stringify({
             type: "LOCATION",
             lat: currentPosRef.current.lat,
-            lng: currentPosRef.current.lng
+            lng: currentPosRef.current.lng,
+            heading: currentPosRef.current.heading,
+            gpsHeading: currentPosRef.current.gpsHeading,
+            accuracy: currentPosRef.current.accuracy
           }));
         }
 
@@ -527,6 +537,9 @@ export default function App() {
       if (pos.hasFix) {
         bodyPayload.lat = pos.lat;
         bodyPayload.lng = pos.lng;
+        if (pos.accuracy !== null) {
+          bodyPayload.accuracy = pos.accuracy;
+        }
       }
 
       const response = await fetch("/api/chat", {
@@ -797,10 +810,16 @@ export default function App() {
 
         <div className="header-greeting">
           Olá, <strong>{credentials.name}</strong>
-          <span className="gps-badge" aria-live="polite">
-            {hasGpsFix
-              ? (currentPos.accuracy !== null ? `GPS ±${Math.round(currentPos.accuracy)}m` : "GPS ativo")
-              : "Sem sinal GPS"}
+          <span
+            className={`gps-badge ${hasGpsFix && currentPos.accuracy !== null && currentPos.accuracy > 50 ? 'warning' : ''}`}
+            role="status"
+            aria-live="polite"
+          >
+            {!hasGpsFix
+              ? "Sem sinal GPS"
+              : (currentPos.accuracy !== null && currentPos.accuracy > 50
+                ? "GPS com precisão baixa"
+                : "GPS ativo")}
           </span>
         </div>
 

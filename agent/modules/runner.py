@@ -45,13 +45,22 @@ def record_user_telemetry(
     lng: float,
     heading: Optional[float] = None,
     gps_heading: Optional[float] = None,
+    accuracy: Optional[float] = None,
 ) -> None:
-    """Atualiza posição, bússola e trajetória recente (movement_bearing) no state da sessão."""
+    """Atualiza posição, precisão, bússola e trajetória recente (movement_bearing) no state da sessão."""
     if state is None:
         return
     now = time.time()
     state["user_lat"] = float(lat)
     state["user_lng"] = float(lng)
+
+    if accuracy is not None:
+        try:
+            acc = float(accuracy)
+            if not math.isnan(acc) and acc >= 0:
+                state["user_accuracy"] = acc
+        except (TypeError, ValueError):
+            pass
 
     if heading is not None:
         try:
@@ -102,6 +111,8 @@ async def process_text_message(data: ChatRequest, isAudio: Optional[bool] = Fals
     if data.lat is not None and data.lng is not None and not (data.lat == 0 and data.lng == 0):
         initial_state["user_lat"] = data.lat
         initial_state["user_lng"] = data.lng
+        if data.accuracy is not None:
+            initial_state["user_accuracy"] = float(data.accuracy)
 
     # 2. Cria a sessão com o estado inicial
     session = await local_service.create_session(
@@ -173,6 +184,7 @@ async def process_audio_stream(
     sessionID: str,
     lat: Optional[float] = None,
     lng: Optional[float] = None,
+    accuracy: Optional[float] = None,
 ):
     await websocket.accept()
     local_service = InMemorySessionService()
@@ -183,6 +195,8 @@ async def process_audio_stream(
     if lat is not None and lng is not None and not (lat == 0 and lng == 0):
         initial_state["user_lat"] = lat
         initial_state["user_lng"] = lng
+        if accuracy is not None:
+            initial_state["user_accuracy"] = float(accuracy)
         print(f"Sessão de áudio iniciada com GPS real: ({lat}, {lng})", flush=True)
 
     session = await local_service.create_session(
@@ -237,6 +251,7 @@ async def process_audio_stream(
                                         float(loc_lng),
                                         heading=payload.get("heading"),
                                         gps_heading=payload.get("gpsHeading"),
+                                        accuracy=payload.get("accuracy"),
                                     )
                                     print(f"GPS atualizado via WS: ({loc_lat}, {loc_lng})", flush=True)
                         except Exception as parse_err:

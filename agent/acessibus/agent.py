@@ -159,7 +159,8 @@ def obterLocalizacaoAtual(tool_context=None) -> dict:
 
         endereco = resultado[0].get("formatted_address", f"{lat},{lng}") if resultado else f"{lat},{lng}"
         referencia = _buscar_referencia_proxima(lat, lng, raio_geral=50.0, raio_terminal=50.0, nome_atual=endereco)
-        print(f"GPS resolvido: ({lat}, {lng}) -> {endereco} (ref: {referencia})", flush=True)
+        accuracy = tool_context.state.get("user_accuracy")
+        print(f"GPS resolvido: ({lat}, {lng}) -> {endereco} (ref: {referencia}, acc: {accuracy})", flush=True)
         resp_loc = {
             "disponivel": True,
             "coordenadas_origem": f"{lat},{lng}",
@@ -167,6 +168,12 @@ def obterLocalizacaoAtual(tool_context=None) -> dict:
         }
         if referencia:
             resp_loc["ponto_referencia_proximo"] = referencia
+        if accuracy is not None and float(accuracy) > 80.0:
+            resp_loc["precisao_gps_baixa"] = True
+            resp_loc["precisao_metros"] = int(round(float(accuracy)))
+            resp_loc["aviso_precisao"] = (
+                "O sinal do GPS está com precisão baixa neste momento; avise o usuário de forma natural e peça para confirmar se está próximo desse endereço."
+            )
         return resp_loc
     except Exception as e:
         print(f"Erro no reverse_geocode: {e}", flush=True)

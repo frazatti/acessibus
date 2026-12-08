@@ -293,6 +293,7 @@ class PositionRequest(BaseModel):
     lng: float
     heading: Optional[float] = None
     gpsHeading: Optional[float] = None
+    accuracy: Optional[float] = None
     targetLat: Optional[float] = None
     targetLng: Optional[float] = None
 
@@ -319,6 +320,7 @@ async def update_position(payload: PositionRequest):
                 payload.lng,
                 heading=payload.heading,
                 gps_heading=payload.gpsHeading,
+                accuracy=payload.accuracy,
             )
             if "target_lat" in active_state and "target_lng" in active_state:
                 target_lat = active_state["target_lat"]
@@ -395,8 +397,9 @@ async def websocket_chat(
     sessionID: str,
     lat: Optional[float] = None,
     lng: Optional[float] = None,
+    accuracy: Optional[float] = None,
 ):
-    await process_audio_stream(websocket, userID, sessionID, lat=lat, lng=lng)
+    await process_audio_stream(websocket, userID, sessionID, lat=lat, lng=lng, accuracy=accuracy)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0")
