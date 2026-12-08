@@ -43,16 +43,22 @@ export default function App() {
   const [isRealGpsEnabled, setIsRealGpsEnabled] = useState(true);
   const [hasGpsFix, setHasGpsFix] = useState(false);
   const [gpsStatus, setGpsStatus] = useState("Obtendo localização GPS...");
-  const [currentPos, setCurrentPos] = useState<{ lat: number; lng: number; heading: number | null }>({
-    lat: 0, lng: 0, heading: null
+  const [currentPos, setCurrentPos] = useState<{ lat: number; lng: number; heading: number | null; accuracy: number | null }>({
+    lat: 0, lng: 0, heading: null, accuracy: null
   });
-  const currentPosRef = useRef<{ lat: number; lng: number; heading: number | null; hasFix: boolean }>({
-    lat: 0, lng: 0, heading: null, hasFix: false
+  const currentPosRef = useRef<{ lat: number; lng: number; heading: number | null; accuracy: number | null; updatedAt: number; hasFix: boolean }>({
+    lat: 0, lng: 0, heading: null, accuracy: null, updatedAt: 0, hasFix: false
   });
+  const [hasCustomTarget, setHasCustomTarget] = useState(false);
   const [targetPos, setTargetPos] = useState({
-    lat: -23.48152, // Uniso Sorocaba (exemplo)
+    lat: -23.48152, // Uniso Sorocaba (usado apenas se editado manualmente no DevTools)
     lng: -47.40052
   });
+  const targetPosRef = useRef({ lat: -23.48152, lng: -47.40052, custom: false });
+
+  useEffect(() => {
+    targetPosRef.current = { ...targetPos, custom: hasCustomTarget };
+  }, [targetPos, hasCustomTarget]);
 
   // Mock Developer Mode States
   const [isMocking, setIsMocking] = useState(false);
@@ -111,11 +117,27 @@ export default function App() {
         const onPositionSuccess = (pos: GeolocationPosition) => {
           const lat = pos.coords.latitude;
           const lng = pos.coords.longitude;
+          const accuracy = typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : null;
+          const now = Date.now();
+          const prev = currentPosRef.current;
+
+          // Evita que uma leitura grosseira (rede/antena > 150m) sobrescreva um fix GPS preciso recente (<= 50m)
+          if (
+            prev.hasFix &&
+            prev.accuracy !== null &&
+            prev.accuracy <= 50 &&
+            accuracy !== null &&
+            accuracy > 150 &&
+            now - prev.updatedAt < 15000
+          ) {
+            return;
+          }
+
           setHasGpsFix(true);
-          setGpsStatus("GPS ativo");
-          setCurrentPos(prev => {
-            const next = { ...prev, lat, lng };
-            currentPosRef.current = { ...next, hasFix: true };
+          setGpsStatus(accuracy !== null ? `GPS ativo (±${Math.round(accuracy)} m)` : "GPS ativo");
+          setCurrentPos(curr => {
+            const next = { ...curr, lat, lng, accuracy };
+            currentPosRef.current = { ...next, updatedAt: now, hasFix: true };
             return next;
           });
 
@@ -132,14 +154,14 @@ export default function App() {
 
         navigator.geolocation.getCurrentPosition(onPositionSuccess, onPositionError, {
           enableHighAccuracy: true,
-          timeout: 10000,
-          maximumAge: 30000
+          timeout: 15000,
+          maximumAge: 0
         });
 
         watchId = navigator.geolocation.watchPosition(
           onPositionSuccess,
           onPositionError,
-          { enableHighAccuracy: true, maximumAge: 10000 }
+          { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
         );
       } else {
         setGpsStatus("GPS não suportado neste navegador");
@@ -165,33 +187,39 @@ export default function App() {
     }
   }, [isRealGpsEnabled]);
 
-  // Sincronização GPS com Backend
+  // Sincronização GPS com Backend (lê refs para não resetar o intervalo a cada movimento/bússola)
   useEffect(() => {
-    let interval: ReturnType<typeof setInterval> | undefined;
-    if (isRealGpsEnabled && isRecording && hasGpsFix) {
-      interval = setInterval(async () => {
-        try {
-          await fetch("/api/update-position", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              sessionID: credentials.sessionId,
-              lat: currentPos.lat,
-              lng: currentPos.lng,
-              heading: currentPos.heading,
-              targetLat: targetPos.lat,
-              targetLng: targetPos.lng
-            })
-          });
-        } catch (e) {
-          console.error("Erro ao enviar posição real:", e);
+    if (!isRealGpsEnabled || !isRecording) return;
+
+    const sendPosition = async () => {
+      const pos = currentPosRef.current;
+      if (!pos.hasFix) return;
+      const target = targetPosRef.current;
+      try {
+        const body: Record<string, unknown> = {
+          sessionID: credentials.sessionId,
+          userID: credentials.userId,
+          lat: pos.lat,
+          lng: pos.lng,
+          heading: pos.heading,
+        };
+        if (target.custom) {
+          body.targetLat = target.lat;
+          body.targetLng = target.lng;
         }
-      }, 5000); // Sincroniza a cada 5 segundos
-    }
-    return () => {
-      if (interval) clearInterval(interval);
+        await fetch("/api/update-position", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+      } catch (e) {
+        console.error("Erro ao enviar posição real:", e);
+      }
     };
-  }, [isRealGpsEnabled, isRecording, hasGpsFix, currentPos, targetPos, credentials.sessionId]);
+
+    const interval = setInterval(sendPosition, 5000);
+    return () => clearInterval(interval);
+  }, [isRealGpsEnabled, isRecording, credentials.sessionId, credentials.userId]);
 
 
   // Loop do Mock de Viagem (Dispara a injeção a cada X segundos se ativado)
@@ -663,7 +691,10 @@ export default function App() {
                       type="number"
                       step="0.00001"
                       value={targetPos.lat}
-                      onChange={e => setTargetPos({ ...targetPos, lat: Number(e.target.value) })}
+                      onChange={e => {
+                        setHasCustomTarget(true);
+                        setTargetPos({ ...targetPos, lat: Number(e.target.value) });
+                      }}
                     />
                   </div>
                   <div className="input-group">
@@ -673,7 +704,10 @@ export default function App() {
                       type="number"
                       step="0.00001"
                       value={targetPos.lng}
-                      onChange={e => setTargetPos({ ...targetPos, lng: Number(e.target.value) })}
+                      onChange={e => {
+                        setHasCustomTarget(true);
+                        setTargetPos({ ...targetPos, lng: Number(e.target.value) });
+                      }}
                     />
                   </div>
                 </div>
@@ -741,7 +775,9 @@ export default function App() {
         <div className="header-greeting">
           Olá, <strong>{credentials.name}</strong>
           <span className="gps-badge" aria-live="polite">
-            {hasGpsFix ? "GPS ativo" : "Sem sinal GPS"}
+            {hasGpsFix
+              ? (currentPos.accuracy !== null ? `GPS ±${Math.round(currentPos.accuracy)}m` : "GPS ativo")
+              : "Sem sinal GPS"}
           </span>
         </div>
 

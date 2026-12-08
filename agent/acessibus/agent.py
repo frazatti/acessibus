@@ -46,29 +46,27 @@ def obterLocalizacaoAtual(tool_context=None) -> dict:
         }
 
     try:
-        resultado = gmaps.reverse_geocode((lat, lng), language="pt-BR")
-        if resultado:
-            primeiro = resultado[0]
-            return {
-                "disponivel": True,
-                "lat": lat,
-                "lng": lng,
-                "place_id": primeiro.get("place_id"),
-                "endereco": primeiro.get("formatted_address", f"{lat}, {lng}")
-            }
+        resultado = gmaps.reverse_geocode(
+            (lat, lng),
+            language="pt-BR",
+            result_type=["street_address", "premise", "route"],
+        )
+        if not resultado:
+            resultado = gmaps.reverse_geocode((lat, lng), language="pt-BR")
+
+        endereco = resultado[0].get("formatted_address", f"{lat},{lng}") if resultado else f"{lat},{lng}"
+        print(f"GPS resolvido: ({lat}, {lng}) -> {endereco}", flush=True)
         return {
             "disponivel": True,
-            "lat": lat,
-            "lng": lng,
-            "endereco": f"{lat}, {lng}"
+            "coordenadas_origem": f"{lat},{lng}",
+            "endereco": endereco,
         }
     except Exception as e:
         print(f"Erro no reverse_geocode: {e}", flush=True)
         return {
             "disponivel": True,
-            "lat": lat,
-            "lng": lng,
-            "endereco": f"{lat}, {lng}"
+            "coordenadas_origem": f"{lat},{lng}",
+            "endereco": f"{lat},{lng}",
         }
 
 
@@ -105,13 +103,23 @@ def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
 
 def buscarHorarios(id_origem: str, id_destino: str, horario_partida: Optional[str] = None, tool_context=None) -> Optional[Union[list, str]]:
     try:
-        print("Buscando horários de transporte público...", flush=True)
         if not horario_partida:
             horario_partida = datetime.now()
 
-        # Permite usar coordenadas "lat,lng" ou place_id diretamente
+        id_origem = (id_origem or "").strip()
+        id_destino = (id_destino or "").strip()
+
+        # Se o modelo passar marcador genérico de origem atual, usa as coordenadas exatas do GPS
+        if id_origem.lower() in ("atual", "gps", "localizacao_atual", "minha_localizacao") and tool_context and hasattr(tool_context, "state"):
+            u_lat = tool_context.state.get("user_lat")
+            u_lng = tool_context.state.get("user_lng")
+            if u_lat is not None and u_lng is not None and not (u_lat == 0 and u_lng == 0):
+                id_origem = f"{u_lat},{u_lng}"
+
+        # Permite usar coordenadas exatas "lat,lng" ou place_id diretamente
         origem_param = id_origem if "," in id_origem else f"place_id:{id_origem}"
         destino_param = id_destino if "," in id_destino else f"place_id:{id_destino}"
+        print(f"Buscando horários de transporte público: origem={origem_param} -> destino={destino_param}", flush=True)
 
         resultadoHorarios = gmaps.directions(
             origin=origem_param,
@@ -125,13 +133,31 @@ def buscarHorarios(id_origem: str, id_destino: str, horario_partida: Optional[st
             print("Nenhuma rota de transporte público foi encontrada.")
             return None
 
-        # Salva as coordenadas finais do destino a partir da rota para o acompanhamento de viagem
+        # Salva o ponto exato de desembarque do ônibus (arrival_stop) para o alerta de descida.
+        # Só usa end_location da rota como fallback caso não haja trecho TRANSIT.
         if resultadoHorarios and tool_context and hasattr(tool_context, "state"):
             try:
-                end_loc = resultadoHorarios[0]['legs'][0]['end_location']
-                tool_context.state['target_lat'] = end_loc['lat']
-                tool_context.state['target_lng'] = end_loc['lng']
-                print(f"Salvo coordenadas finais do destino via directions no estado: lat={end_loc['lat']}, lng={end_loc['lng']}", flush=True)
+                leg = resultadoHorarios[0]['legs'][0]
+                target_loc = leg['end_location']
+                stop_name = leg.get('end_address', 'destino')
+
+                for step in leg.get('steps', []):
+                    if step.get('travel_mode') == 'TRANSIT':
+                        arrival_stop = step.get('transit_details', {}).get('arrival_stop', {})
+                        if arrival_stop.get('location'):
+                            target_loc = arrival_stop['location']
+                            stop_name = arrival_stop.get('name', stop_name)
+                            break
+
+                tool_context.state['target_lat'] = target_loc['lat']
+                tool_context.state['target_lng'] = target_loc['lng']
+                tool_context.state['target_stop_name'] = stop_name
+                tool_context.state['alert_stage'] = 0
+                print(
+                    f"Destino de desembarque salvo no estado: '{stop_name}' "
+                    f"({target_loc['lat']}, {target_loc['lng']})",
+                    flush=True,
+                )
             except Exception as se:
                 print(f"Erro ao salvar coordenadas no estado via directions: {se}", flush=True)
 
@@ -159,9 +185,9 @@ acessiBusTextAgent = Agent(
     - Se `obterLocalizacaoAtual` retornar que o GPS está indisponível e o usuário não informou onde está, pergunte educadamente em qual endereço/ponto de referência e cidade ele se encontra antes de calcular a rota.
 
     **Fluxo de Trabalho:**
-    1. Se a origem não foi informada, chame `obterLocalizacaoAtual`. Caso tenha sido informada, use `buscarPlaceId` para a origem.
+    1. Se a origem não foi informada, chame `obterLocalizacaoAtual` e use exatamente o campo `coordenadas_origem` (`"lat,lng"`) como `id_origem` em `buscarHorarios` (NÃO passe o endereço de volta para `buscarPlaceId`, para manter a precisão exata do GPS). Caso a origem tenha sido informada pelo usuário, use `buscarPlaceId` para a origem.
     2. Use `buscarPlaceId` para o destino.
-    3. Use `buscarHorarios` com o `place_id` (ou `lat,lng`) de origem e o `place_id` de destino.
+    3. Use `buscarHorarios` com `coordenadas_origem` (ou `place_id` de origem) e o `place_id` de destino.
     4. Retorne apenas o passo-a-passo. NUNCA cite os dados brutos da API, place IDs, coordenadas nem explique as ferramentas usadas.
     """,
     tools=[obterLocalizacaoAtual, buscarHorarios, buscarPlaceId]
@@ -205,8 +231,8 @@ acessiBusAudioAgent = Agent(
 
     **Seu fluxo de trabalho obrigatório:**
     1. **Entidades:** Identifique a Origem, Destino e Horário sugerido pelo usuário no áudio.
-    2. **Locais:** Se não houver origem falada, chame `obterLocalizacaoAtual`. Use `buscarPlaceId` para identificar o destino (e a origem, caso falada).
-    3. **Rota:** Chame sigilosamente a ferramenta `buscarHorarios` com os IDs recebidos.
+    2. **Locais:** Se não houver origem falada, chame `obterLocalizacaoAtual` e passe o campo `coordenadas_origem` (`"lat,lng"`) diretamente para `buscarHorarios` (NÃO converta a origem atual com `buscarPlaceId`, para preservar a precisão exata do GPS). Use `buscarPlaceId` apenas para o destino (e para a origem caso o usuário tenha falado outro lugar).
+    3. **Rota:** Chame sigilosamente a ferramenta `buscarHorarios` com a origem exata e o `place_id` do destino.
     4. **Resposta Final:** Fale o resultado em frases curtas e que facilitem a memorização auditiva, informando também que você pode acompanhar a viagem e avisar a hora de descer.
 
     **Sistema de Acompanhamento de Viagem (GPS):**

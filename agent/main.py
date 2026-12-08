@@ -331,36 +331,37 @@ def haversine(lat1, lon1, lat2, lon2):
 
 class PositionRequest(BaseModel):
     sessionID: str
+    userID: str = "admin"
     lat: float
     lng: float
     heading: Optional[float] = None
-    targetLat: float
-    targetLng: float
+    targetLat: Optional[float] = None
+    targetLng: Optional[float] = None
 
 @app.post("/update-position")
 async def update_position(payload: PositionRequest):
     if payload.lat == 0 and payload.lng == 0:
         return {"status": "ignored", "detail": "Coordenadas GPS ainda não disponíveis."}
 
-    # Tenta obter as coordenadas finais reais do destino da sessão ativa
     target_lat = payload.targetLat
     target_lng = payload.targetLng
-    
+    target_stop_name = "ponto de descida"
+    active_state = None
     loaded_from_memory = False
-    
-    # 1. Tenta buscar em memória na sessão de áudio ativa (tempo real durante a chamada)
+
+    # 1. Busca destino e estado na sessão de áudio ativa em memória
     try:
         from modules.runner import active_sessions
         active_session = active_sessions.get(payload.sessionID)
         if active_session and active_session.state is not None:
-            state = active_session.state
-            state["user_lat"] = payload.lat
-            state["user_lng"] = payload.lng
-            if "target_lat" in state and "target_lng" in state:
-                target_lat = state["target_lat"]
-                target_lng = state["target_lng"]
+            active_state = active_session.state
+            active_state["user_lat"] = payload.lat
+            active_state["user_lng"] = payload.lng
+            if "target_lat" in active_state and "target_lng" in active_state:
+                target_lat = active_state["target_lat"]
+                target_lng = active_state["target_lng"]
+                target_stop_name = active_state.get("target_stop_name", target_stop_name)
                 loaded_from_memory = True
-                print(f"UpdatePosition: Usando coordenadas do destino em memória ativa (Live): ({target_lat}, {target_lng})", flush=True)
     except Exception as e:
         print(f"Erro ao buscar destino em memória ativa: {e}", flush=True)
 
@@ -368,31 +369,60 @@ async def update_position(payload: PositionRequest):
     if not loaded_from_memory:
         try:
             from modules.persistence import load_session_history
-            saved_data = load_session_history("admin", payload.sessionID)
+            saved_data = load_session_history(payload.userID, payload.sessionID)
             if isinstance(saved_data, dict) and "state" in saved_data:
                 state = saved_data["state"]
                 if "target_lat" in state and "target_lng" in state:
                     target_lat = state["target_lat"]
                     target_lng = state["target_lng"]
-                    print(f"UpdatePosition: Usando coordenadas do destino em disco: ({target_lat}, {target_lng})", flush=True)
+                    target_stop_name = state.get("target_stop_name", target_stop_name)
         except Exception as e:
             print(f"Erro ao buscar destino persistido em disco: {e}", flush=True)
+
+    # Sem destino definido na sessão nem no DevTools -> apenas atualiza posição do usuário
+    if target_lat is None or target_lng is None or (target_lat == 0 and target_lng == 0):
+        return {"status": "no_target", "detail": "Posição atualizada; aguardando destino de rota."}
 
     distancia = haversine(payload.lat, payload.lng, target_lat, target_lng)
     proximity_meters, arrival_meters = get_alert_distances()
 
-    # Se estiver abaixo da distância configurada, avisa o agente
-    if distancia < proximity_meters:
-        msg = f"Estamos chegando perto! Você está a aproximadamente {int(distancia)} metros do destino."
-        # Se estiver MUITO perto, muda a mensagem
-        if distancia < arrival_meters:
-            msg = "Atenção! Você está chegando exatamente agora no ponto de descida."
-            
+    # Controle de estágios para avisar apenas 1 vez em cada faixa (sem spam a cada 5s)
+    # 0 = longe | 1 = aviso de aproximação enviado | 2 = aviso de descida imediata enviado
+    current_stage = int(active_state.get("alert_stage", 0)) if active_state is not None else 0
+    msg = None
+    next_stage = current_stage
+
+    if distancia < arrival_meters and current_stage < 2:
+        msg = f"Atenção! Você está chegando agora no ponto de descida ({target_stop_name}), a cerca de {int(distancia)} metros. Já pode puxar o sinal para descer."
+        next_stage = 2
+    elif distancia < proximity_meters and current_stage < 1:
+        msg = f"Prepare-se! Você está se aproximando do ponto de descida ({target_stop_name}), a aproximadamente {int(distancia)} metros. Eu te aviso na hora exata de descer."
+        next_stage = 1
+
+    if msg:
         from modules import inject_mock_gps
-        await inject_mock_gps(payload.sessionID, msg)
-        return {"status": "alert_sent", "distance": distancia, "target_lat": target_lat, "target_lng": target_lng}
-    
-    return {"status": "ok", "distance": distancia, "target_lat": target_lat, "target_lng": target_lng}
+        enviado = await inject_mock_gps(payload.sessionID, msg)
+        if enviado:
+            if active_state is not None:
+                active_state["alert_stage"] = next_stage
+            print(f"Alerta GPS (estágio {next_stage}) enviado para {payload.sessionID}: {int(distancia)}m até {target_stop_name}", flush=True)
+            return {
+                "status": "alert_sent",
+                "stage": next_stage,
+                "distance": distancia,
+                "target_stop_name": target_stop_name,
+                "target_lat": target_lat,
+                "target_lng": target_lng,
+            }
+
+    return {
+        "status": "ok",
+        "stage": current_stage,
+        "distance": distancia,
+        "target_stop_name": target_stop_name,
+        "target_lat": target_lat,
+        "target_lng": target_lng,
+    }
 
 # Rota WebSocket nativa dedicada exclusivamente a manter um canal contínuo de áudio (Live Stream)
 @app.websocket("/ws/chat/{userID}/{sessionID}")
