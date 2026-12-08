@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 208" width="410" height="104" role="img" aria-label="AcessiBus">
+  <style>
+    @media (prefers-color-scheme: dark) {
+      text { fill: #f5f5f5; }
+      tspan { fill: #7bb8eb; }
+    }
+  </style>
+  <!-- Ícone Pino AcessiBus (mesma geometria de favicon.svg deslocada para 0,0) -->
+  <g transform="translate(-24 -27)">
+    <path
+      fill="#005191"
+      stroke="#D9D9D9"
+      stroke-width="3.5"
+      stroke-linejoin="round"
+      d="M 128 34 C 81.6 34 44 71.6 44 118 C 44 176 128 228 128 228 C 128 228 212 176 212 118 C 212 71.6 174.4 34 128 34 Z"
+    />
+    <g fill="#FEFEFE" transform="translate(-32 -18.5) scale(1.25)">
+      <rect x="94"  y="65" width="8" height="18" rx="4" />
+      <rect x="109" y="59" width="8" height="30" rx="4" />
+      <rect x="124" y="65" width="8" height="18" rx="4" />
+      <rect x="139" y="59" width="8" height="30" rx="4" />
+      <rect x="154" y="65" width="8" height="18" rx="4" />
+    </g>
+    <g transform="translate(68.6 100) scale(1.8)">
+      <rect x="17" y="0" width="24" height="4" rx="2" fill="#050B1B" />
+      <path fill="#FEFEFE" d="M 6 4 L 59 4 C 62.8 4 66 7 66 11 L 66 31 C 66 33.2 64.2 35 62 35 L 4 35 C 1.8 35 0 33.2 0 31 L 0 10 C 0 6.7 2.7 4 6 4 Z" />
+      <rect x="5" y="9" width="12" height="11" rx="2" fill="#005191" />
+      <rect x="20" y="9" width="12" height="11" rx="2" fill="#005191" />
+      <rect x="35" y="9" width="12" height="11" rx="2" fill="#005191" />
+      <path fill="#005191" d="M 50 9 L 59.5 9 C 61 9 62 10 62 11.5 L 62 23 L 50 23 Z" />
+      <rect x="61" y="27" width="5" height="3" rx="1" fill="#050B1B" />
+      <circle cx="15" cy="35" r="6.5" fill="#050B1B" />
+      <circle cx="15" cy="35" r="4" fill="#FEFEFE" />
+      <circle cx="51" cy="35" r="6.5" fill="#050B1B" />
+      <circle cx="51" cy="35" r="4" fill="#FEFEFE" />
+    </g>
+  </g>
+
+  <!-- Wordmark AcessiBus alinhado horizontalmente à frente do ícone -->
+  <text
+    x="220"
+    y="138"
+    font-family="'Ubuntu', system-ui, -apple-system, sans-serif"
+    font-size="116"
+    font-weight="700"
+    letter-spacing="-3"
+    fill="#050B1B"
+  >Acessi<tspan fill="#005191">Bus</tspan></text>
+</svg>
