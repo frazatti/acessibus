@@ -238,7 +238,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-midnight font-sans selection:bg-google-blue/30">
+    <div className="min-h-screen bg-midnight font-serif selection:bg-google-blue/30">
       {/* Background Grid */}
       <div className="fixed inset-0 bg-grid-white pointer-events-none" />
       <div className="fixed inset-0 bg-gradient-to-b from-transparent via-midnight/50 to-midnight pointer-events-none" />
@@ -348,7 +348,7 @@ export default function App() {
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0.1 }}
-          className="max-w-4xl text-center font-display text-5xl font-extrabold leading-[1.1] text-slate-50 sm:text-7xl md:text-8xl"
+          className="max-w-4xl text-center font-display text-5xl font-bold leading-[1.1] text-slate-50 sm:text-7xl md:text-8xl"
         >
           A visão que faltava. <br />
           <span className="bg-gradient-to-r from-google-blue via-neon-purple to-google-blue bg-clip-text text-transparent">
