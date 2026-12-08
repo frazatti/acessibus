@@ -4,6 +4,11 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.4.1] - 2026-12-08
+
+### Fixed
+- Normalização de códigos de linha vindos do GTFS do Google Maps com prefixo extra (ex.: `T30` → `30` via tabela oficial da Urbes), preservando linhas que realmente usam letra (`T240`, `D210`, `A181`) e garantindo cruzamento de horários e plataforma da Urbes também para essas linhas.
+
 ## [1.4.0] - 2026-12-08
 
 ### Added

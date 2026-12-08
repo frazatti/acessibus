@@ -148,15 +148,30 @@ def _filter_upcoming(times: List[str], ref_hhmm: str, limit: int = 4) -> List[st
     return upcoming[:limit]
 
 
-def get_urbes_line_schedule(linha: str, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
-    """Retorna os próximos horários oficiais da Urbes para uma linha (com cache em disco de 24h)."""
+def _lookup_line_meta(index: Dict[str, Dict[str, str]], linha: str) -> Optional[Dict[str, str]]:
+    """Busca a linha no índice da Urbes; se o Google Maps enviar prefixo extra (ex: 'T30' -> '30'), faz fallback sem a letra."""
     norm = _normalize_line_code(linha)
     if not norm:
+        return None
+    meta = index.get(norm)
+    if meta:
+        return meta
+    # Fallback para prefixos do GTFS do Google Maps que não existem na Urbes (ex: 'T30' -> '30')
+    m = re.match(r"^[A-Z](\d+(?:/\d+)?)$", norm)
+    if m:
+        stripped = _normalize_line_code(m.group(1))
+        return index.get(stripped)
+    return None
+
+
+def get_urbes_line_schedule(linha: str, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
+    """Retorna os próximos horários oficiais da Urbes para uma linha (com cache em disco de 24h)."""
+    if not _normalize_line_code(linha):
         return None
 
     cache = _load_cache()
     index = _fetch_lines_index(cache)
-    line_meta = index.get(norm)
+    line_meta = _lookup_line_meta(index, linha)
     if not line_meta:
         return None
 
@@ -266,13 +281,12 @@ def _parse_itinerary_html(html: str) -> Dict[str, Any]:
 
 def get_urbes_itinerary(linha: str) -> Optional[Dict[str, Any]]:
     """Retorna terminal, plataforma, ponto e itinerário completo (ida/volta) da Urbes com cache de 7 dias."""
-    norm = _normalize_line_code(linha)
-    if not norm:
+    if not _normalize_line_code(linha):
         return None
 
     cache = _load_cache()
     index = _fetch_lines_index(cache)
-    line_meta = index.get(norm)
+    line_meta = _lookup_line_meta(index, linha)
     if not line_meta:
         return None
 

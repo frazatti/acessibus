@@ -812,6 +812,11 @@ async def _enrich_transit_step_async(step: dict, client: httpx.AsyncClient) -> t
         dep_ref_task, arr_ref_task, urbes_sched_task, urbes_itin_task
     )
 
+    # Normaliza código da linha pelo código oficial da Urbes (ex: GTFS 'T30' -> '30')
+    official_line = (urbes_info or {}).get("linha") or (itin_info or {}).get("linha")
+    if official_line:
+        line_name = official_line
+
     passo_onibus: dict = {
         "modo": "ONIBUS",
         "linha": line_name,
