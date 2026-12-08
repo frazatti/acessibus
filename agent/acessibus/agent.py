@@ -1,7 +1,8 @@
 from google.adk.agents import Agent
 import googlemaps
+import requests
 from typing import Optional, Union
-from datetime import datetime
+from datetime import datetime, timezone
 from dotenv import load_dotenv, find_dotenv
 import os
 
@@ -70,71 +71,249 @@ def obterLocalizacaoAtual(tool_context=None) -> dict:
         }
 
 
+def _build_waypoint(value: str) -> dict:
+    """Converte 'lat,lng' ou place_id para o formato Waypoint da Routes API v2."""
+    if "," in value:
+        lat_str, lng_str = value.split(",", 1)
+        return {
+            "location": {
+                "latLng": {
+                    "latitude": float(lat_str.strip()),
+                    "longitude": float(lng_str.strip()),
+                }
+            }
+        }
+    return {"placeId": value}
+
+
 def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
     print(f"Buscando place id para: {endereco}", flush=True)
+    user_lat = None
+    user_lng = None
+    if tool_context and hasattr(tool_context, "state"):
+        u_lat = tool_context.state.get("user_lat")
+        u_lng = tool_context.state.get("user_lng")
+        if u_lat is not None and u_lng is not None and not (u_lat == 0 and u_lng == 0):
+            user_lat = float(u_lat)
+            user_lng = float(u_lng)
+
+    # 1. Tenta Places API (New) — mais precisa para pontos de interesse e nomes populares
+    try:
+        payload = {
+            "textQuery": endereco,
+            "languageCode": "pt-BR",
+            "regionCode": "BR",
+            "maxResultCount": 1,
+        }
+        if user_lat is not None and user_lng is not None:
+            payload["locationBias"] = {
+                "circle": {
+                    "center": {"latitude": user_lat, "longitude": user_lng},
+                    "radius": 15000.0,
+                }
+            }
+
+        resp = requests.post(
+            "https://places.googleapis.com/v1/places:searchText",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": API_MAPS,
+                "X-Goog-FieldMask": "places.id,places.displayName,places.formattedAddress",
+            },
+            json=payload,
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            places = resp.json().get("places") or []
+            if places and places[0].get("id"):
+                place_id = places[0]["id"]
+                name = places[0].get("displayName", {}).get("text", endereco)
+                print(f"[Places API New] '{endereco}' -> {name} ({place_id})", flush=True)
+                return place_id
+        else:
+            print(f"[Places API New] status {resp.status_code}, usando fallback Geocoding: {resp.text[:200]}", flush=True)
+    except Exception as e:
+        print(f"[Places API New] erro ({e}), usando fallback Geocoding...", flush=True)
+
+    # 2. Fallback automático para Geocoding API (legado)
     try:
         geocode_kwargs = {
             "region": "br",
             "language": "pt-BR",
         }
-
-        # Usa a localização real do usuário como viés geográfico (bounds ~15km)
-        # para evitar que endereços genéricos caiam no centro de São Paulo
-        if tool_context and hasattr(tool_context, "state"):
-            user_lat = tool_context.state.get("user_lat")
-            user_lng = tool_context.state.get("user_lng")
-            if user_lat is not None and user_lng is not None and not (user_lat == 0 and user_lng == 0):
-                delta = 0.15
-                geocode_kwargs["bounds"] = {
-                    "southwest": {"lat": user_lat - delta, "lng": user_lng - delta},
-                    "northeast": {"lat": user_lat + delta, "lng": user_lng + delta},
-                }
+        if user_lat is not None and user_lng is not None:
+            delta = 0.15
+            geocode_kwargs["bounds"] = {
+                "southwest": {"lat": user_lat - delta, "lng": user_lng - delta},
+                "northeast": {"lat": user_lat + delta, "lng": user_lng + delta},
+            }
 
         resultadoGeocode = gmaps.geocode(endereco, **geocode_kwargs)
-
         if not resultadoGeocode:
             return None
-
         return resultadoGeocode[0]['place_id']
     except Exception as e:
         print(f"Erro no geocoding: {e}")
         return None
 
 
-def buscarHorarios(id_origem: str, id_destino: str, horario_partida: Optional[str] = None, tool_context=None) -> Optional[Union[list, str]]:
+def buscarHorarios(
+    id_origem: str,
+    id_destino: str,
+    horario_partida: Optional[str] = None,
+    preferencia: str = "LESS_WALKING",
+    tool_context=None,
+) -> Optional[Union[dict, list, str]]:
+    id_origem = (id_origem or "").strip()
+    id_destino = (id_destino or "").strip()
+
+    # Se o modelo passar marcador genérico de origem atual, usa as coordenadas exatas do GPS
+    if id_origem.lower() in ("atual", "gps", "localizacao_atual", "minha_localizacao") and tool_context and hasattr(tool_context, "state"):
+        u_lat = tool_context.state.get("user_lat")
+        u_lng = tool_context.state.get("user_lng")
+        if u_lat is not None and u_lng is not None and not (u_lat == 0 and u_lng == 0):
+            id_origem = f"{u_lat},{u_lng}"
+
+    # 1. Tenta Routes API v2 (computeRoutes) com LESS_WALKING / FEWER_TRANSFERS e FieldMask compacto
+    try:
+        routing_pref = "FEWER_TRANSFERS" if (preferencia or "").upper() == "FEWER_TRANSFERS" else "LESS_WALKING"
+        body = {
+            "origin": _build_waypoint(id_origem),
+            "destination": _build_waypoint(id_destino),
+            "travelMode": "TRANSIT",
+            "computeAlternativeRoutes": False,
+            "languageCode": "pt-BR",
+            "units": "METRIC",
+            "transitPreferences": {
+                "routingPreference": routing_pref,
+            },
+        }
+        if horario_partida:
+            body["departureTime"] = horario_partida
+        else:
+            body["departureTime"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        field_mask = ",".join([
+            "routes.duration",
+            "routes.distanceMeters",
+            "routes.localizedValues",
+            "routes.legs.startLocation",
+            "routes.legs.endLocation",
+            "routes.legs.steps.travelMode",
+            "routes.legs.steps.distanceMeters",
+            "routes.legs.steps.localizedValues",
+            "routes.legs.steps.navigationInstruction",
+            "routes.legs.steps.transitDetails",
+        ])
+
+        resp = requests.post(
+            "https://routes.googleapis.com/directions/v2:computeRoutes",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": API_MAPS,
+                "X-Goog-FieldMask": field_mask,
+            },
+            json=body,
+            timeout=12,
+        )
+
+        if resp.status_code == 200:
+            routes = resp.json().get("routes") or []
+            if routes:
+                route = routes[0]
+                leg = (route.get("legs") or [{}])[0]
+                loc_vals = route.get("localizedValues") or {}
+                end_latlng = (leg.get("endLocation") or {}).get("latLng") or {}
+                target_lat = end_latlng.get("latitude")
+                target_lng = end_latlng.get("longitude")
+                stop_name = "destino"
+
+                passos = []
+                for step in leg.get("steps") or []:
+                    mode = step.get("travelMode", "")
+                    step_dist = (step.get("localizedValues") or {}).get("distance", {}).get("text", "")
+                    step_dur = (step.get("localizedValues") or {}).get("staticDuration", {}).get("text", "")
+                    if mode == "TRANSIT":
+                        td = step.get("transitDetails") or {}
+                        sd = td.get("stopDetails") or {}
+                        dep_stop = (sd.get("departureStop") or {}).get("name", "")
+                        arr_stop_obj = sd.get("arrivalStop") or {}
+                        arr_stop = arr_stop_obj.get("name", "")
+                        arr_latlng = (arr_stop_obj.get("location") or {}).get("latLng") or {}
+                        if arr_latlng.get("latitude") is not None and stop_name == "destino":
+                            target_lat = arr_latlng["latitude"]
+                            target_lng = arr_latlng["longitude"]
+                            stop_name = arr_stop or stop_name
+
+                        line = td.get("transitLine") or {}
+                        line_name = line.get("nameShort") or line.get("name") or ""
+                        td_loc = td.get("localizedValues") or {}
+                        dep_time = ((td_loc.get("departureTime") or {}).get("time") or {}).get("text", "")
+                        arr_time = ((td_loc.get("arrivalTime") or {}).get("time") or {}).get("text", "")
+                        passos.append({
+                            "modo": "ONIBUS",
+                            "linha": line_name,
+                            "sentido": td.get("headsign", ""),
+                            "ponto_embarque": dep_stop,
+                            "horario_embarque": dep_time,
+                            "ponto_desembarque": arr_stop,
+                            "horario_desembarque": arr_time,
+                            "numero_paradas": td.get("stopCount"),
+                            "duracao": step_dur,
+                        })
+                    else:
+                        instr = (step.get("navigationInstruction") or {}).get("instructions", "")
+                        passos.append({
+                            "modo": "CAMINHADA",
+                            "instrucao": instr,
+                            "distancia": step_dist,
+                            "duracao": step_dur,
+                        })
+
+                if tool_context and hasattr(tool_context, "state") and target_lat is not None and target_lng is not None:
+                    tool_context.state["target_lat"] = target_lat
+                    tool_context.state["target_lng"] = target_lng
+                    tool_context.state["target_stop_name"] = stop_name
+                    tool_context.state["alert_stage"] = 0
+                    print(
+                        f"[Routes API v2] Desembarque salvo: '{stop_name}' ({target_lat}, {target_lng})",
+                        flush=True,
+                    )
+
+                return {
+                    "api": "routes_v2",
+                    "preferencia": routing_pref,
+                    "duracao_total": (loc_vals.get("duration") or {}).get("text", route.get("duration")),
+                    "distancia_total": (loc_vals.get("distance") or {}).get("text", f"{route.get('distanceMeters', 0)} m"),
+                    "ponto_desembarque": stop_name,
+                    "passos": passos,
+                }
+        else:
+            print(f"[Routes API v2] status {resp.status_code}, usando fallback Directions Legacy: {resp.text[:200]}", flush=True)
+    except Exception as e:
+        print(f"[Routes API v2] erro ({e}), usando fallback Directions Legacy...", flush=True)
+
+    # 2. Fallback automático para Directions API (legado)
     try:
         if not horario_partida:
             horario_partida = datetime.now()
 
-        id_origem = (id_origem or "").strip()
-        id_destino = (id_destino or "").strip()
-
-        # Se o modelo passar marcador genérico de origem atual, usa as coordenadas exatas do GPS
-        if id_origem.lower() in ("atual", "gps", "localizacao_atual", "minha_localizacao") and tool_context and hasattr(tool_context, "state"):
-            u_lat = tool_context.state.get("user_lat")
-            u_lng = tool_context.state.get("user_lng")
-            if u_lat is not None and u_lng is not None and not (u_lat == 0 and u_lng == 0):
-                id_origem = f"{u_lat},{u_lng}"
-
-        # Permite usar coordenadas exatas "lat,lng" ou place_id diretamente
         origem_param = id_origem if "," in id_origem else f"place_id:{id_origem}"
         destino_param = id_destino if "," in id_destino else f"place_id:{id_destino}"
-        print(f"Buscando horários de transporte público: origem={origem_param} -> destino={destino_param}", flush=True)
+        print(f"[Directions Legacy] origem={origem_param} -> destino={destino_param}", flush=True)
 
         resultadoHorarios = gmaps.directions(
             origin=origem_param,
             destination=destino_param,
             mode="transit",
             departure_time=horario_partida,
-            language="pt-BR"
+            language="pt-BR",
         )
 
         if not resultadoHorarios:
             print("Nenhuma rota de transporte público foi encontrada.")
             return None
 
-        # Salva o ponto exato de desembarque do ônibus (arrival_stop) para o alerta de descida.
-        # Só usa end_location da rota como fallback caso não haja trecho TRANSIT.
         if resultadoHorarios and tool_context and hasattr(tool_context, "state"):
             try:
                 leg = resultadoHorarios[0]['legs'][0]
@@ -154,7 +333,7 @@ def buscarHorarios(id_origem: str, id_destino: str, horario_partida: Optional[st
                 tool_context.state['target_stop_name'] = stop_name
                 tool_context.state['alert_stage'] = 0
                 print(
-                    f"Destino de desembarque salvo no estado: '{stop_name}' "
+                    f"[Directions Legacy] Desembarque salvo: '{stop_name}' "
                     f"({target_loc['lat']}, {target_loc['lng']})",
                     flush=True,
                 )
