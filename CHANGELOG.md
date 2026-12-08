@@ -4,6 +4,12 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.7.1] - 2026-12-08
+
+### Alterado
+- Integra a renderização gráfica da versão 1.6.1 à navegação e às preferências de acessibilidade da versão 1.7.0.
+- Regenera os arquivos estáticos de produção com as duas mudanças.
+
 ## [1.7.0] - 2026-12-08
 
 ### Alterado
@@ -11,6 +17,11 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 - Reúne conta, feedback do microfone e GPS nas configurações, com parâmetros avançados e botão de salvar.
 - Preserva a sessão do navegador após recarregar e permite sair da conta, integrando a autenticação com o backend SQLite.
 - Mantém a precisão do GPS e o encerramento de chamadas ociosas da versão anterior.
+
+## [1.6.1] - 2026-12-08
+
+### Changed
+- Ajustes internos de renderização gráfica e atualização do build de produção do frontend.
 
 ## [1.6.0] - 2026-12-08
 
