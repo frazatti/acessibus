@@ -28,6 +28,85 @@ else:
 # Verifica e carrega as chaves de API do Google Maps para acesso aos serviços
 gmaps = googlemaps.Client(key=API_MAPS)
 
+def _buscar_referencia_proxima(lat: float, lng: float, raio_metros: float = 160.0, nome_atual: str = "") -> Optional[str]:
+    """Usa Places API (New) searchNearby filtrando apenas terminais e marcos conhecidos (evita lojinhas desconhecidas)."""
+    try:
+        resp = requests.post(
+            "https://places.googleapis.com/v1/places:searchNearby",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": API_MAPS,
+                "X-Goog-FieldMask": "places.displayName,places.primaryType,places.types",
+            },
+            json={
+                "includedTypes": [
+                    "bus_station",
+                    "transit_station",
+                    "train_station",
+                    "subway_station",
+                    "shopping_mall",
+                    "university",
+                    "hospital",
+                    "park",
+                    "supermarket",
+                    "church",
+                    "city_hall",
+                    "bank",
+                    "pharmacy",
+                ],
+                "locationRestriction": {
+                    "circle": {
+                        "center": {"latitude": float(lat), "longitude": float(lng)},
+                        "radius": float(raio_metros),
+                    }
+                },
+                "rankPreference": "DISTANCE",
+                "maxResultCount": 5,
+                "languageCode": "pt-BR",
+            },
+            timeout=6,
+        )
+        if resp.status_code != 200:
+            return None
+
+        places = resp.json().get("places") or []
+        if not places:
+            return None
+
+        transit_types = {"bus_station", "transit_station", "train_station", "subway_station"}
+        nome_atual_low = (nome_atual or "").lower()
+
+        def is_valid_name(name: str) -> bool:
+            if not name or len(name.strip()) < 4:
+                return False
+            low = name.strip().lower()
+            # Ignora nomes que são apenas endereços de rua ou iguais ao nome atual
+            if low.startswith(("rua ", "r. ", "av.", "avenida ", "rod.", "estrada ")):
+                return False
+            if nome_atual_low and low in nome_atual_low:
+                return False
+            return True
+
+        # 1. Prioriza terminais/estações de transporte com nome real
+        for p in places:
+            p_types = set(p.get("types") or [])
+            if p.get("primaryType") in transit_types or (p_types & transit_types):
+                name = (p.get("displayName") or {}).get("text", "")
+                if is_valid_name(name):
+                    return name
+
+        # 2. Caso contrário, retorna o marco conhecido mais próximo (hospital, shopping, praça, mercado, etc.)
+        for p in places:
+            name = (p.get("displayName") or {}).get("text", "")
+            if is_valid_name(name):
+                return name
+
+        return None
+    except Exception as e:
+        print(f"[Places Nearby] erro ao buscar referência próxima: {e}", flush=True)
+        return None
+
+
 def obterLocalizacaoAtual(tool_context=None) -> dict:
     """Obtém a localização atual real do usuário a partir do GPS do dispositivo."""
     print("Buscando localização atual do usuário via GPS...", flush=True)
@@ -56,12 +135,16 @@ def obterLocalizacaoAtual(tool_context=None) -> dict:
             resultado = gmaps.reverse_geocode((lat, lng), language="pt-BR")
 
         endereco = resultado[0].get("formatted_address", f"{lat},{lng}") if resultado else f"{lat},{lng}"
-        print(f"GPS resolvido: ({lat}, {lng}) -> {endereco}", flush=True)
-        return {
+        referencia = _buscar_referencia_proxima(lat, lng, raio_metros=120.0, nome_atual=endereco)
+        print(f"GPS resolvido: ({lat}, {lng}) -> {endereco} (ref: {referencia})", flush=True)
+        resp_loc = {
             "disponivel": True,
             "coordenadas_origem": f"{lat},{lng}",
             "endereco": endereco,
         }
+        if referencia:
+            resp_loc["ponto_referencia_proximo"] = referencia
+        return resp_loc
     except Exception as e:
         print(f"Erro no reverse_geocode: {e}", flush=True)
         return {
@@ -236,21 +319,31 @@ def buscarHorarios(
                     if mode == "TRANSIT":
                         td = step.get("transitDetails") or {}
                         sd = td.get("stopDetails") or {}
-                        dep_stop = (sd.get("departureStop") or {}).get("name", "")
+                        dep_stop_obj = sd.get("departureStop") or {}
+                        dep_stop = dep_stop_obj.get("name", "")
+                        dep_latlng = (dep_stop_obj.get("location") or {}).get("latLng") or {}
+                        dep_ref = None
+                        if dep_latlng.get("latitude") is not None:
+                            dep_ref = _buscar_referencia_proxima(dep_latlng["latitude"], dep_latlng["longitude"], raio_metros=160.0, nome_atual=dep_stop)
+
                         arr_stop_obj = sd.get("arrivalStop") or {}
                         arr_stop = arr_stop_obj.get("name", "")
                         arr_latlng = (arr_stop_obj.get("location") or {}).get("latLng") or {}
+                        arr_ref = None
+                        if arr_latlng.get("latitude") is not None:
+                            arr_ref = _buscar_referencia_proxima(arr_latlng["latitude"], arr_latlng["longitude"], raio_metros=160.0, nome_atual=arr_stop)
+
                         if arr_latlng.get("latitude") is not None and stop_name == "destino":
                             target_lat = arr_latlng["latitude"]
                             target_lng = arr_latlng["longitude"]
-                            stop_name = arr_stop or stop_name
+                            stop_name = arr_ref if (arr_ref and arr_stop.lower().startswith(("rua ", "r. ", "av.", "avenida ", "rod."))) else (arr_stop or stop_name)
 
                         line = td.get("transitLine") or {}
                         line_name = line.get("nameShort") or line.get("name") or ""
                         td_loc = td.get("localizedValues") or {}
                         dep_time = ((td_loc.get("departureTime") or {}).get("time") or {}).get("text", "")
                         arr_time = ((td_loc.get("arrivalTime") or {}).get("time") or {}).get("text", "")
-                        passos.append({
+                        passo_onibus = {
                             "modo": "ONIBUS",
                             "linha": line_name,
                             "sentido": td.get("headsign", ""),
@@ -260,7 +353,12 @@ def buscarHorarios(
                             "horario_desembarque": arr_time,
                             "numero_paradas": td.get("stopCount"),
                             "duracao": step_dur,
-                        })
+                        }
+                        if dep_ref and dep_ref.lower() not in dep_stop.lower():
+                            passo_onibus["referencia_embarque"] = dep_ref
+                        if arr_ref and arr_ref.lower() not in arr_stop.lower():
+                            passo_onibus["referencia_desembarque"] = arr_ref
+                        passos.append(passo_onibus)
                     else:
                         instr = (step.get("navigationInstruction") or {}).get("instructions", "")
                         passos.append({
@@ -355,6 +453,7 @@ acessiBusTextAgent = Agent(
 
     **Regras de Comunicação (MUITO IMPORTANTE):**
     - Seja EXTREMAMENTE breve, direto e use linguagem do dia a dia.
+    - Sempre que a rota trouxer `referencia_embarque` ou `referencia_desembarque` (ex: um terminal, praça ou local conhecido), cite esse ponto de referência junto com o endereço para facilitar a orientação.
     - Dê as instruções em formato de Markdown usando **negrito** para destacar os nomes dos locais e ônibus.
     - Formate em bullet points curtos para facilitar a leitura.
 
@@ -423,6 +522,7 @@ acessiBusAudioAgent = Agent(
     - NUNCA use formatações visuais que não são lidas de forma bacana em voz natural (como listas, asteriscos ou formatação em markdown).
     - NUNCA descreva seu processo mental ou cite nomes de ferramentas que está chamando em plano de fundo.
     - Seja literal, simples e direto: "O ônibus vai passar às 14 horas e 10 minutos. Ande até o ponto da Praça e pegue a linha Bairro."
+    - Sempre que a rota informar `referencia_embarque` ou `referencia_desembarque` (como um terminal ou local conhecido), fale esse ponto de referência junto com a rua, pois facilita muito para o passageiro se localizar.
     """,
     tools=[obterLocalizacaoAtual, buscarHorarios, buscarPlaceId]
 )
