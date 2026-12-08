@@ -1,20 +1,31 @@
 import { useState, useRef, useEffect } from 'react';
 import ReactMarkdown from 'react-markdown';
 import './index.css';
+import { AppNavigation, type AppScreen } from './components/AppNavigation';
+import { SettingsScreen } from './components/SettingsScreen';
+import { loadPreferences, savePreferences, type Preferences } from './preferences';
+import { GpsSettings } from './components/GpsSettings';
+import { LoginForm } from './components/LoginForm';
+import { AcessiBusLogo } from './components/AcessiBusLogo';
 
 interface ChatMessage {
   sender: 'user' | 'agent';
   text: string;
 }
 
+function createConversationId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
 export default function App() {
-  const [mode, setMode] = useState<'audio' | 'text'>('audio');
+  const [screen, setScreen] = useState<AppScreen>('audio');
+  const mainRef = useRef<HTMLElement>(null);
 
   // Áudio States
   const [isRecording, setIsRecording] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const isMutedRef = useRef(false);
-  const [audioStatus, setAudioStatus] = useState("Toque no botão de microfone para falar");
+  const [audioStatus, setAudioStatus] = useState("");
 
   useEffect(() => {
     isMutedRef.current = isMuted;
@@ -26,21 +37,26 @@ export default function App() {
   const [isTyping, setIsTyping] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  const [isDarkMode, setIsDarkMode] = useState(true);
-  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [preferences, setPreferences] = useState(loadPreferences);
+  const [announcement, setAnnouncement] = useState('');
+  const [checkingSession, setCheckingSession] = useState(true);
+  const loginHeadingRef = useRef<HTMLHeadingElement>(null);
+  const focusLoginRef = useRef(false);
+  const conversationRef = useRef(new AbortController());
+  const isDarkMode = preferences.darkMode;
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [loginError, setLoginError] = useState("");
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [loginFields, setLoginFields] = useState({ username: "", password: "" });
 
   const [credentials, setCredentials] = useState({
-    userId: "admin",
-    name: "Administrador",
-    sessionId: "sessao_123"
+    userId: "",
+    name: "",
+    sessionId: ""
   });
 
   // GPS/Bússola Real States
-  const [isRealGpsEnabled, setIsRealGpsEnabled] = useState(true);
+  const isRealGpsEnabled = isAuthenticated && preferences.gps;
   const [hasGpsFix, setHasGpsFix] = useState(false);
   const [gpsStatus, setGpsStatus] = useState("Obtendo localização GPS...");
   const [currentPos, setCurrentPos] = useState<{ lat: number; lng: number; heading: number | null }>({
@@ -49,15 +65,10 @@ export default function App() {
   const currentPosRef = useRef<{ lat: number; lng: number; heading: number | null; hasFix: boolean }>({
     lat: 0, lng: 0, heading: null, hasFix: false
   });
-  const [targetPos, setTargetPos] = useState({
-    lat: -23.48152, // Uniso Sorocaba (exemplo)
-    lng: -47.40052
-  });
-
-  // Mock Developer Mode States
+  const targetPos = preferences.advancedGps;
+  const mockDelay = targetPos.interval;
+  const mockStartDelay = targetPos.initialDelay;
   const [isMocking, setIsMocking] = useState(false);
-  const [mockDelay, setMockDelay] = useState(8); // Segundos
-  const [mockStartDelay, setMockStartDelay] = useState(30); // Delay inicial em segundos
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -67,22 +78,52 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', isDarkMode ? 'dark' : 'light');
-  }, [isDarkMode]);
+    document.documentElement.dataset.textSize = preferences.textSize;
+    document.documentElement.toggleAttribute('data-high-contrast', preferences.highContrast);
+    savePreferences(preferences);
+  }, [isDarkMode, preferences]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    async function restoreSession() {
+      try {
+        const response = await fetch('/api/session', { signal: controller.signal });
+        if (!response.ok) return;
+        const { user } = await response.json();
+        if (controller.signal.aborted || !user?.username) return;
+        setCredentials({ userId: user.username, name: user.name, sessionId: createConversationId() });
+        setIsAuthenticated(true);
+      } catch {
+        // The login form remains available when the server cannot restore a session.
+      } finally {
+        if (!controller.signal.aborted) setCheckingSession(false);
+      }
+    }
+    void restoreSession();
+    return () => controller.abort();
+  }, []);
+
+  function changePreferences(values: Partial<Preferences>, message: string) {
+    setPreferences(current => ({ ...current, ...values }));
+    setAnnouncement(message);
+  }
+
+  function toggleTheme() {
+    changePreferences({ darkMode: !isDarkMode }, isDarkMode ? 'Tema claro ativado.' : 'Tema escuro ativado.');
+  }
 
   // Rola o chat para o fim quando tem nova mensagem
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, isTyping]);
+  }, [messages, isTyping, screen]);
 
-  // Fecha o modal com Escape
   useEffect(() => {
-    if (!isModalOpen) return;
-    const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setIsModalOpen(false);
-    };
-    window.addEventListener('keydown', handleEsc);
-    return () => window.removeEventListener('keydown', handleEsc);
-  }, [isModalOpen]);
+    if (isAuthenticated) mainRef.current?.focus();
+    else if (focusLoginRef.current) {
+      loginHeadingRef.current?.focus();
+      focusLoginRef.current = false;
+    }
+  }, [isAuthenticated, screen]);
 
   // Atalho de Teclado para o Mock (Shift + M)
   useEffect(() => {
@@ -231,14 +272,19 @@ export default function App() {
 
   // ===================== ÁUDIO LOGIC =====================
   const startRecording = async () => {
+    if (audioContextRef.current) return;
+    let startingContext: AudioContext | undefined;
     try {
       const AudioCtx = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) throw new Error("AudioContext não suportado");
       const audioContext = new AudioCtx({ sampleRate: 16000 });
+      startingContext = audioContext;
       audioContextRef.current = audioContext;
       if (audioContext.state === 'suspended') {
         await audioContext.resume();
       }
+
+      if (audioContextRef.current !== audioContext) return;
 
       // Keep-alive de silêncio para evitar auto-suspend no iOS/Safari
       try {
@@ -266,6 +312,10 @@ export default function App() {
         }
       }
 
+      if (audioContextRef.current !== audioContext) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
       setAudioStatus("Conectando ao assistente...");
       streamRef.current = stream;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -273,19 +323,21 @@ export default function App() {
 
       const pos = currentPosRef.current;
       const gpsQuery = pos.hasFix ? `?lat=${encodeURIComponent(pos.lat)}&lng=${encodeURIComponent(pos.lng)}` : '';
-      wsRef.current = new WebSocket(`${protocol}//${wsHost}/ws/chat/${credentials.userId}/${credentials.sessionId}${gpsQuery}`);
+      const socket = new WebSocket(`${protocol}//${wsHost}/ws/chat/${credentials.userId}/${credentials.sessionId}${gpsQuery}`);
 
-      wsRef.current.onopen = async () => {
-        if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+      wsRef.current = socket;
+      socket.onopen = async () => {
+        if (audioContext.state === 'suspended') {
           try {
-            await audioContextRef.current.resume();
+            await audioContext.resume();
           } catch (e) {
             console.error("Erro ao resumir AudioContext no onopen:", e);
           }
         }
 
+        if (wsRef.current !== socket || socket.readyState !== WebSocket.OPEN) return;
         if (currentPosRef.current.hasFix) {
-          wsRef.current?.send(JSON.stringify({
+          socket.send(JSON.stringify({
             type: "LOCATION",
             lat: currentPosRef.current.lat,
             lng: currentPosRef.current.lng
@@ -295,14 +347,15 @@ export default function App() {
         setIsRecording(true);
         setIsMuted(false);
         silenceFramesToSendRef.current = 6;
+        confirmMicrophone(true);
         setAudioStatus("Ouvindo... Toque novamente no microfone para enviar");
-        wsRef.current?.send("START");
+        socket.send("START");
 
         const source = audioContext.createMediaStreamSource(stream);
         const processor = audioContext.createScriptProcessor(4096, 1, 1);
 
         processor.onaudioprocess = (e) => {
-          if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+          if (wsRef.current !== socket || socket.readyState !== WebSocket.OPEN) return;
           const inputData = e.inputBuffer.getChannelData(0);
           const pcmData = new Int16Array(inputData.length);
 
@@ -310,7 +363,7 @@ export default function App() {
             if (silenceFramesToSendRef.current > 0) {
               silenceFramesToSendRef.current--;
               const silentPcm = new Int16Array(inputData.length);
-              wsRef.current.send(silentPcm.buffer);
+              socket.send(silentPcm.buffer);
             } else {
               const outputData = e.outputBuffer.getChannelData(0);
               outputData.fill(0);
@@ -325,7 +378,7 @@ export default function App() {
               const s = Math.max(-1, Math.min(1, inputData[i]));
               pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
             }
-            wsRef.current.send(pcmData.buffer);
+            socket.send(pcmData.buffer);
           }
 
           const outputData = e.outputBuffer.getChannelData(0);
@@ -338,29 +391,30 @@ export default function App() {
 
       let nextPlayTime = 0;
 
-      wsRef.current.onmessage = async (event) => {
+      socket.onmessage = async (event) => {
         try {
-          if (!audioContextRef.current) return;
+          if (wsRef.current !== socket) return;
 
-          if (audioContextRef.current.state === 'suspended') {
-            await audioContextRef.current.resume();
+          if (audioContext.state === 'suspended') {
+            await audioContext.resume();
           }
 
           const buffer = await event.data.arrayBuffer();
+          if (wsRef.current !== socket) return;
           const int16Data = new Int16Array(buffer);
 
-          const audioBuf = audioContextRef.current.createBuffer(1, int16Data.length, 24000);
+          const audioBuf = audioContext.createBuffer(1, int16Data.length, 24000);
           const channel = audioBuf.getChannelData(0);
 
           for (let i = 0; i < int16Data.length; i++) {
             channel[i] = int16Data[i] / 32768.0;
           }
 
-          const source = audioContextRef.current.createBufferSource();
+          const source = audioContext.createBufferSource();
           source.buffer = audioBuf;
-          source.connect(audioContextRef.current.destination);
+          source.connect(audioContext.destination);
 
-          const currentTime = audioContextRef.current.currentTime;
+          const currentTime = audioContext.currentTime;
           if (nextPlayTime < currentTime) nextPlayTime = currentTime;
 
           source.start(nextPlayTime);
@@ -371,18 +425,21 @@ export default function App() {
         }
       };
 
-      wsRef.current.onerror = () => {
+      socket.onerror = () => {
         setAudioStatus("Erro na conexão com o assistente");
         stopRecording();
       };
 
-      wsRef.current.onclose = () => {
+      socket.onclose = () => {
         stopRecording();
       };
 
     } catch (err) {
       console.error(err);
-      setAudioStatus("Erro ao acessar o microfone. Verifique as permissões.");
+      if (!startingContext || audioContextRef.current === startingContext) {
+        stopRecording();
+        setAudioStatus("Erro ao acessar o microfone. Verifique as permissões.");
+      }
     }
   };
 
@@ -390,7 +447,7 @@ export default function App() {
     setIsRecording(false);
     setIsMuted(false);
     setIsMocking(false);
-    setAudioStatus("Toque no botão de microfone para falar");
+    setAudioStatus("");
 
     if (silenceSourceRef.current) {
       try {
@@ -400,16 +457,57 @@ export default function App() {
     }
 
     if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
-      audioContextRef.current.close();
+      void audioContextRef.current.close();
     }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach(track => track.stop());
-    }
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
+    audioContextRef.current = null;
+    streamRef.current?.getTracks().forEach(track => track.stop());
+    streamRef.current = null;
+    const socket = wsRef.current;
+    wsRef.current = null;
+    if (socket) {
+      socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+      socket.close();
     }
   };
+
+  function resetConversation() {
+    stopRecording();
+    conversationRef.current.abort();
+    conversationRef.current = new AbortController();
+    setMessages([]);
+    setChatInput('');
+    setIsTyping(false);
+    setCredentials(current => ({ ...current, sessionId: createConversationId() }));
+  }
+
+  async function logout() {
+    stopRecording();
+    const response = await fetch('/api/logout', { method: 'POST' });
+    if (!response.ok) throw new Error('Logout failed');
+    resetConversation();
+    setCredentials({ userId: '', name: '', sessionId: '' });
+    setLoginFields({ username: '', password: '' });
+    setScreen('audio');
+    setAnnouncement('');
+    focusLoginRef.current = true;
+    setIsAuthenticated(false);
+  }
+
+  function confirmMicrophone(listening: boolean) {
+    if (preferences.micVibration) navigator.vibrate?.(listening ? 35 : [25, 35, 25]);
+    const context = audioContextRef.current;
+    if (!preferences.micSound || !context || context.state !== 'running') return;
+    const tone = context.createOscillator();
+    const volume = context.createGain();
+    tone.frequency.value = listening ? 660 : 440;
+    const end = context.currentTime + 0.09;
+    volume.gain.setValueAtTime(0.08, context.currentTime);
+    volume.gain.exponentialRampToValueAtTime(0.001, end);
+    tone.connect(volume).connect(context.destination);
+    tone.onended = () => { tone.disconnect(); volume.disconnect(); };
+    tone.start();
+    tone.stop(end);
+  }
 
   // Alterna fala por toque/clique simples (100% compatível com TalkBack e VoiceOver)
   const handleMicToggle = () => {
@@ -421,6 +519,7 @@ export default function App() {
       startRecording();
     } else if (isMuted) {
       setIsMuted(false);
+      confirmMicrophone(true);
       silenceFramesToSendRef.current = 6;
       setAudioStatus("Ouvindo... Toque novamente no microfone para enviar");
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -428,6 +527,7 @@ export default function App() {
       }
     } else {
       setIsMuted(true);
+      confirmMicrophone(false);
       silenceFramesToSendRef.current = 6;
       setAudioStatus("Microfone pausado. Aguardando resposta ou toque para falar novamente");
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -444,7 +544,7 @@ export default function App() {
     const handleKeyDown = (e: KeyboardEvent) => {
       const tag = document.activeElement?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
-      if (e.code === 'Space' && mode === 'audio' && !e.repeat) {
+      if (e.code === 'Space' && isAuthenticated && screen === 'audio' && !e.repeat) {
         e.preventDefault();
         handleMicToggleRef.current();
       }
@@ -452,13 +552,14 @@ export default function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [mode]);
+  }, [isAuthenticated, screen]);
 
 
   // ===================== TEXT CHAT LOGIC =====================
   const sendMessage = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!chatInput.trim()) return;
+    if (!chatInput.trim() || isTyping) return;
+    const { signal } = conversationRef.current;
 
     const userMessage = chatInput.trim();
     setMessages(prev => [...prev, { sender: 'user', text: userMessage }]);
@@ -481,18 +582,20 @@ export default function App() {
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal,
         body: JSON.stringify(bodyPayload)
       });
 
       if (!response.ok) throw new Error("Erro da API Textual");
       const data = await response.json();
 
-      setMessages(prev => [...prev, { sender: 'agent', text: data.response }]);
+      if (!signal.aborted) setMessages(prev => [...prev, { sender: 'agent', text: data.response }]);
     } catch (error) {
+      if (signal.aborted) return;
       console.error(error);
       setMessages(prev => [...prev, { sender: 'agent', text: "Erro ao comunicar com a rede." }]);
     } finally {
-      setIsTyping(false);
+      if (!signal.aborted) setIsTyping(false);
     }
   };
 
@@ -502,88 +605,141 @@ export default function App() {
     setIsLoggingIn(true);
 
     try {
-      const response = await fetch("/api/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          username: loginFields.username,
-          password: loginFields.password
-        })
-      });
-
-      if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.detail || "Falha na autenticação");
+      let response: Response;
+      try {
+        response = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: loginFields.username,
+            password: loginFields.password
+          })
+        });
+      } catch {
+        throw new Error("Sem conexão com o servidor. Verifique sua rede ou se o backend está em execução.");
       }
 
-      const data = await response.json();
+      const rawBody = await response.text();
+      let data: { detail?: string; user?: { username: string; name: string } } | null = null;
+      if (rawBody) {
+        try {
+          data = JSON.parse(rawBody);
+        } catch {
+          data = null;
+        }
+      }
+
+      if (!response.ok) {
+        if (data?.detail) {
+          throw new Error(data.detail);
+        }
+        if (response.status === 401 || response.status === 403) {
+          throw new Error("Usuário ou senha incorretos.");
+        }
+        if (response.status >= 500) {
+          throw new Error("Servidor indisponível no momento. Verifique se o backend está rodando e tente novamente.");
+        }
+        throw new Error(`Não foi possível concluir o acesso (código ${response.status}).`);
+      }
+
+      if (!data?.user) {
+        throw new Error("Resposta inválida do servidor. Verifique a conexão com a API.");
+      }
+
       setCredentials({
         userId: data.user.username,
         name: data.user.name,
-        sessionId: `sessao_${Math.random().toString(36).substr(2, 9)}`
+        sessionId: createConversationId()
       });
+      setLoginFields({ username: "", password: "" });
       setIsAuthenticated(true);
     } catch (err: unknown) {
-      setLoginError(err instanceof Error ? err.message : "Falha na autenticação");
+      setLoginError(err instanceof Error ? err.message : "Não foi possível realizar o login. Tente novamente.");
     } finally {
       setIsLoggingIn(false);
     }
   };
 
 
+  if (checkingSession) {
+    return <main className="screen-content"><p role="status">Verificando sessão…</p></main>;
+  }
+
   if (!isAuthenticated) {
+    // Alturas orgânicas estáticas para o espectro de voz (puramente decorativas, aria-hidden)
+    const etherealBars = [
+      22, 34, 48, 30, 62, 84, 54, 96, 70, 44, 78, 108, 66, 90,
+      52, 74, 98, 60, 40, 82, 58, 36, 64, 46, 30, 50, 28, 20
+    ];
+
     return (
-      <div className="app-container">
-        <main className="login-container" aria-label="Tela de acesso ao AcessiBus">
-          <div className="login-card">
-            <div className="login-header">
-              <div className="logo-container" style={{ transform: 'scale(1.35)', marginBottom: '0.75rem' }} aria-hidden="true">
-                <svg className="logo-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                  <path d="M4 16c0 .88.39 1.67 1 2.22V20c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-1h8v1c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-1.78c.61-.55 1-1.34 1-2.22V6c0-3.5-3.58-4-8-4s-8 .5-8 4v10zm3.5 1c-.83 0-1.5-.67-1.5-1.5S6.67 14 7.5 14s1.5.67 1.5 1.5S8.33 17 7.5 17zm9 0c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zm1.5-6H6V6h12v5z" />
-                </svg>
-                <span className="logo-text">AcessiBus</span>
-              </div>
-              <h1>AcessiBus</h1>
-              <p>Entre com suas credenciais de acesso</p>
+      <div className="auth-shell">
+        <a href="#login-username" className="skip-link">Ir para o login</a>
+
+        {/* Ondas/barras de voz estáticas integrando o fundo das duas colunas */}
+        <aside className="auth-brand" aria-label="Apresentação institucional do AcessiBus">
+          <div className="auth-brand-copy">
+            <div className="auth-brand-logo-wrap">
+              <AcessiBusLogo />
             </div>
 
-            <form className="login-form" onSubmit={handleLogin}>
-              <div className="input-group">
-                <label htmlFor="login-username">Usuário</label>
-                <input
-                  id="login-username"
-                  type="text"
-                  autoComplete="username"
-                  placeholder="Digite seu usuário"
-                  value={loginFields.username}
-                  onChange={e => setLoginFields({ ...loginFields, username: e.target.value })}
-                  required
-                />
-              </div>
+            <h2 className="auth-headline">
+              Transporte público guiado por voz.
+            </h2>
 
-              <div className="input-group">
-                <label htmlFor="login-password">Senha</label>
-                <input
-                  id="login-password"
-                  type="password"
-                  autoComplete="current-password"
-                  placeholder="Digite sua senha"
-                  value={loginFields.password}
-                  onChange={e => setLoginFields({ ...loginFields, password: e.target.value })}
-                  required
-                />
-              </div>
+            <p className="auth-lead">
+              Consulte linhas, acompanhe seu trajeto em tempo real e receba alertas sonoros de proximidade com autonomia.
+            </p>
+          </div>
 
-              {loginError && (
-                <div className="error-message" role="alert" aria-live="assertive">
-                  {loginError}
-                </div>
+          {/* Composição gráfica editorial estática: espectro de voz em 3 tons de azul */}
+          <div className="auth-voice-sculpture" aria-hidden="true">
+            <div className="sculpture-bars">
+              {etherealBars.slice(0, 22).map((h, idx) => {
+                const tone = h >= 78 ? 'tone-1' : h >= 50 ? 'tone-2' : 'tone-3';
+                return (
+                  <span
+                    key={idx}
+                    className={`sculpture-bar ${tone}`}
+                    style={{ '--bar-h': `${Math.round(h * 1.22)}px` } as React.CSSProperties}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        </aside>
+
+        <main id="login-main" className="auth-form-side" aria-labelledby="login-form-title">
+          <LoginForm
+            headingRef={loginHeadingRef}
+            fields={loginFields}
+            onFieldsChange={setLoginFields}
+            onSubmit={handleLogin}
+            loginError={loginError}
+            isLoggingIn={isLoggingIn}
+          />
+
+          <div className="auth-utility-bar" role="region" aria-label="Preferências de exibição">
+            <button
+              type="button"
+              className="utility-btn"
+              onClick={toggleTheme}
+              aria-label={isDarkMode ? "Mudar para tema claro" : "Mudar para tema escuro"}
+              aria-pressed={isDarkMode}
+              title={isDarkMode ? "Mudar para tema claro" : "Mudar para tema escuro"}
+            >
+              {isDarkMode ? (
+                <>
+                  <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 7c-2.76 0-5 2.24-5 5s2.24 5 5 5 5-2.24 5-5-2.24-5-5-5zM2 13h2c.55 0 1-.45 1-1s-.45-1-1-1H2c-.55 0-1 .45-1 1s.45 1 1 1zm18 0h2c.55 0 1-.45 1-1s-.45-1-1-1h-2c-.55 0-1 .45-1 1s.45 1 1 1zM11 2v2c0 .55.45 1 1 1s1-.45 1-1V2c0-.55-.45-1-1-1s-1 .45-1 1zm0 18v2c0 .55.45 1 1 1s1-.45 1-1v-2c0-.55-.45-1-1-1s-1 .45-1 1z" /></svg>
+                  <span className="utility-btn-label">Claro</span>
+                </>
+              ) : (
+                <>
+                  <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3c-4.97 0-9 4.03-9 9s4.03 9 9 9 9-4.03 9-9c0-.46-.04-.92-.1-1.36-.98 1.37-2.58 2.26-4.4 2.26-3.03 0-5.5-2.47-5.5-5.5 0-1.82.89-3.42 2.26-4.4C12.92 3.04 12.46 3 12 3z" /></svg>
+                  <span className="utility-btn-label">Escuro</span>
+                </>
               )}
-
-              <button className="login-btn" type="submit" disabled={isLoggingIn}>
-                {isLoggingIn ? "Autenticando..." : "Entrar"}
-              </button>
-            </form>
+            </button>
           </div>
         </main>
       </div>
@@ -599,157 +755,16 @@ export default function App() {
 
   return (
     <div className="app-container">
-      {/* Modal Overlay Config */}
-      {isModalOpen && (
-        <div
-          className="modal-overlay"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="modal-title"
-        >
-          <div className="modal-content">
-            <h2 id="modal-title">Configurações e Localização</h2>
-
-            <div className="input-group">
-              <label htmlFor="cred-userid">ID do Usuário</label>
-              <input
-                id="cred-userid"
-                value={credentials.userId}
-                onChange={e => setCredentials({ ...credentials, userId: e.target.value })}
-              />
-            </div>
-
-            <div className="input-group">
-              <label htmlFor="cred-sessionid">ID da Sessão</label>
-              <input
-                id="cred-sessionid"
-                value={credentials.sessionId}
-                onChange={e => setCredentials({ ...credentials, sessionId: e.target.value })}
-              />
-            </div>
-
-            {/* Dev Tools Section */}
-            <div className="dev-tools-section">
-              <h3>Ferramentas de GPS e Simulação</h3>
-
-              <div className="toggle-group">
-                <label htmlFor="toggle-real-gps">GPS Real</label>
-                <button
-                  id="toggle-real-gps"
-                  type="button"
-                  aria-pressed={isRealGpsEnabled}
-                  className={`mock-btn ${isRealGpsEnabled ? 'active' : ''}`}
-                  onClick={() => setIsRealGpsEnabled(!isRealGpsEnabled)}
-                >
-                  {isRealGpsEnabled ? 'Ativado' : 'Desativado'}
-                </button>
-              </div>
-
-              {isRealGpsEnabled && (
-                <div className="dev-tools-section" style={{ border: 'none', padding: 0, marginTop: 0 }}>
-                  <div className="gps-readout" role="status" aria-live="polite">
-                    Status: {gpsStatus}<br />
-                    {hasGpsFix && (
-                      <>
-                        Lat: {currentPos.lat.toFixed(5)} | Lng: {currentPos.lng.toFixed(5)}<br />
-                        Direção: {currentPos.heading?.toFixed(0) ?? 'N/A'}°
-                      </>
-                    )}
-                  </div>
-                  <div className="input-group">
-                    <label htmlFor="target-lat">Latitude do Destino</label>
-                    <input
-                      id="target-lat"
-                      type="number"
-                      step="0.00001"
-                      value={targetPos.lat}
-                      onChange={e => setTargetPos({ ...targetPos, lat: Number(e.target.value) })}
-                    />
-                  </div>
-                  <div className="input-group">
-                    <label htmlFor="target-lng">Longitude do Destino</label>
-                    <input
-                      id="target-lng"
-                      type="number"
-                      step="0.00001"
-                      value={targetPos.lng}
-                      onChange={e => setTargetPos({ ...targetPos, lng: Number(e.target.value) })}
-                    />
-                  </div>
-                </div>
-              )}
-
-              <div className="input-group">
-                <label htmlFor="mock-delay">Intervalo do Mock GPS (segundos)</label>
-                <input
-                  id="mock-delay"
-                  type="number"
-                  min="5"
-                  value={mockDelay}
-                  onChange={e => setMockDelay(Number(e.target.value))}
-                />
-              </div>
-
-              <div className="input-group">
-                <label htmlFor="mock-start-delay">Atraso Inicial do Mock (segundos)</label>
-                <input
-                  id="mock-start-delay"
-                  type="number"
-                  min="0"
-                  value={mockStartDelay}
-                  onChange={e => setMockStartDelay(Number(e.target.value))}
-                />
-              </div>
-
-              <div className="toggle-group">
-                <label htmlFor="toggle-mock-gps">Simulação de Viagem (Mock)</label>
-                <button
-                  id="toggle-mock-gps"
-                  type="button"
-                  aria-pressed={isMocking}
-                  className={`mock-btn ${isMocking ? 'active' : ''}`}
-                  onClick={() => setIsMocking(!isMocking)}
-                >
-                  {isMocking ? 'Ativado' : 'Desativado'}
-                </button>
-              </div>
-              <small className="helper-text">
-                Quando ativado durante uma chamada de voz, envia alertas simulados de aproximação ao destino.
-              </small>
-            </div>
-
-            <button
-              type="button"
-              className="modal-close-btn"
-              onClick={() => setIsModalOpen(false)}
-            >
-              Fechar configurações
-            </button>
-          </div>
-        </div>
-      )}
-
+      <a href="#main-content" className="skip-link">Pular para o conteúdo principal</a>
       {/* Header */}
       <header className="header">
-        <div className="logo-container">
-          <svg className="logo-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-            <path d="M4 16c0 .88.39 1.67 1 2.22V20c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-1h8v1c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-1.78c.61-.55 1-1.34 1-2.22V6c0-3.5-3.58-4-8-4s-8 .5-8 4v10zm3.5 1c-.83 0-1.5-.67-1.5-1.5S6.67 14 7.5 14s1.5.67 1.5 1.5S8.33 17 7.5 17zm9 0c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zm1.5-6H6V6h12v5z" />
-          </svg>
-          <h1 className="logo-text">AcessiBus</h1>
-        </div>
-
-        <div className="header-greeting">
-          Olá, <strong>{credentials.name}</strong>
-          <span className="gps-badge" aria-live="polite">
-            {hasGpsFix ? "GPS ativo" : "Sem sinal GPS"}
-          </span>
-        </div>
+        <AcessiBusLogo className="header-logo" />
 
         <div className="header-actions">
           <button
             type="button"
             className="icon-btn theme-btn"
-            onClick={() => setIsDarkMode(!isDarkMode)}
+            onClick={toggleTheme}
             aria-label={isDarkMode ? "Mudar para tema claro" : "Mudar para tema escuro"}
             aria-pressed={isDarkMode}
           >
@@ -760,177 +775,156 @@ export default function App() {
             )}
           </button>
 
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={() => setIsModalOpen(true)}
-            aria-label="Abrir configurações e ferramentas de localização"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.06-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.73 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.06.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .43-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.49-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z" /></svg>
-          </button>
         </div>
       </header>
 
-      {/* Main Content Area based on Mode */}
-      {mode === 'audio' ? (
-        <main className="main-content" aria-label="Assistente por voz">
-          <button
-            type="button"
-            className={`mic-button ${isListening ? 'recording' : ''} ${isRecording && isMuted ? 'muted' : ''}`}
-            onClick={handleMicToggle}
-            aria-label={micAriaLabel}
-            aria-pressed={isListening}
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-              <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5-3c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z" />
-            </svg>
-          </button>
-
-          <div className={`visualizer ${isListening ? 'active' : ''}`} aria-hidden="true">
-            <div className="bar"></div>
-            <div className="bar"></div>
-            <div className="bar"></div>
-            <div className="bar"></div>
-            <div className="bar"></div>
-            <div className="bar"></div>
-            <div className="bar"></div>
-            <div className="bar"></div>
-            <div className="bar"></div>
-          </div>
-
-          {isRecording && (
+      <main
+        key={screen}
+        ref={mainRef}
+        id="main-content"
+        tabIndex={-1}
+        aria-labelledby="screen-title"
+        className={screen === 'audio' ? 'main-content' : screen === 'text' ? 'chat-container' : 'screen-content'}
+      >
+        {screen === 'audio' && (
+          <>
+            <div className="voice-intro">
+              <h1 id="screen-title" className="voice-title">Assistente por voz</h1>
+              <p>Toque no microfone e pergunte, por exemplo: “Quando passa o próximo ônibus?”</p>
+            </div>
             <button
               type="button"
-              className="end-call-btn"
-              onClick={stopRecording}
-              aria-label="Encerrar chamada de voz com o AcessiBus"
-            >
-              Encerrar chamada
-            </button>
-          )}
-
-          <p className="status-text" role="status" aria-live="polite" aria-atomic="true">
-            {audioStatus}
-          </p>
-        </main>
-      ) : (
-        <main className="chat-container" aria-label="Assistente por texto">
-          <div
-            className="chat-messages"
-            role="log"
-            aria-live="polite"
-            aria-relevant="additions"
-            aria-label="Histórico de mensagens"
-          >
-            {messages.length === 0 && (
-              <p className="chat-empty-text">
-                Envie uma mensagem para iniciar o chat textual com o AcessiBus.
-              </p>
-            )}
-            {messages.map((msg, idx) => (
-              <div
-                key={idx}
-                className={`chat-bubble ${msg.sender} ${msg.sender === 'agent' ? 'markdown-body' : ''}`}
-              >
-                <span className="sr-only">
-                  {msg.sender === 'user' ? 'Você disse: ' : 'AcessiBus respondeu: '}
-                </span>
-                {msg.sender === 'agent' ? (
-                  <ReactMarkdown>{msg.text}</ReactMarkdown>
-                ) : (
-                  msg.text
-                )}
-              </div>
-            ))}
-            {isTyping && (
-              <div className="chat-bubble agent" role="status" aria-label="AcessiBus está digitando">
-                <div className="typing-indicator" aria-hidden="true">
-                  <div className="typing-dot"></div>
-                  <div className="typing-dot"></div>
-                  <div className="typing-dot"></div>
-                </div>
-              </div>
-            )}
-            <div ref={messagesEndRef} />
-          </div>
-
-          <form className="chat-input-area" onSubmit={sendMessage}>
-            <label htmlFor="chat-input" className="sr-only">
-              Digite sua mensagem para o AcessiBus
-            </label>
-            <input
-              id="chat-input"
-              type="text"
-              className="chat-input"
-              placeholder="Escreva sua mensagem..."
-              value={chatInput}
-              onChange={e => setChatInput(e.target.value)}
-            />
-            <button
-              type="submit"
-              className="chat-send-btn"
-              aria-label="Enviar mensagem"
+              className={`mic-button ${isListening ? 'recording' : ''} ${isRecording && isMuted ? 'muted' : ''}`}
+              onClick={handleMicToggle}
+              aria-label={micAriaLabel}
+              aria-pressed={isListening}
             >
               <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
+                <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5-3c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z" />
               </svg>
             </button>
-          </form>
-        </main>
-      )}
 
-      {/* Bottom Navigation */}
-      <nav className="bottom-nav" aria-label="Navegação principal">
-        <button
-          type="button"
-          className="nav-item home"
-          onClick={() => setMode('audio')}
-          aria-label="Início"
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-            <path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z" />
-          </svg>
-          <span className="nav-label">Início</span>
-        </button>
+            <div className={`visualizer ${isListening ? 'active' : ''}`} aria-hidden="true">
+              <div className="bar"></div>
+              <div className="bar"></div>
+              <div className="bar"></div>
+              <div className="bar"></div>
+              <div className="bar"></div>
+              <div className="bar"></div>
+              <div className="bar"></div>
+              <div className="bar"></div>
+              <div className="bar"></div>
+            </div>
 
-        <button
-          type="button"
-          className={`nav-item ${mode === 'audio' ? 'active' : ''}`}
-          onClick={() => setMode('audio')}
-          aria-label="Modo de voz"
-          aria-current={mode === 'audio' ? 'page' : undefined}
-        >
-          <svg viewBox="0 0 24 24" fill="none" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="22"></line>
-          </svg>
-          <span className="nav-label">Voz</span>
-        </button>
+            {isRecording && (
+              <button
+                type="button"
+                className="end-call-btn"
+                onClick={stopRecording}
+                aria-label="Encerrar chamada de voz com o AcessiBus"
+              >
+                Encerrar chamada
+              </button>
+            )}
 
-        <button
-          type="button"
-          className={`nav-item ${mode === 'text' ? 'active' : ''}`}
-          onClick={() => setMode('text')}
-          aria-label="Modo de chat em texto"
-          aria-current={mode === 'text' ? 'page' : undefined}
-        >
-          <svg viewBox="0 0 24 24" fill="none" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
-          </svg>
-          <span className="nav-label">Chat</span>
-        </button>
+            <p className={audioStatus ? "status-text" : "sr-only"} role="status">
+              {audioStatus}
+            </p>
+          </>
+        )}
+        {screen === 'text' && (
+          <>
+            <h1 id="screen-title" className="sr-only">Chat com o AcessiBus</h1>
+            <div
+              className="chat-messages"
+              role="log"
+              aria-live="polite"
+              aria-relevant="additions"
+              aria-label="Histórico de mensagens"
+            >
+              {messages.length === 0 && (
+                <p className="chat-empty-text">
+                  Envie uma mensagem para iniciar o chat textual com o AcessiBus.
+                </p>
+              )}
+              {messages.map((msg, idx) => (
+                <div
+                  key={idx}
+                  className={`chat-bubble ${msg.sender} ${msg.sender === 'agent' ? 'markdown-body' : ''}`}
+                >
+                  <span className="sr-only">
+                    {msg.sender === 'user' ? 'Você disse: ' : 'AcessiBus respondeu: '}
+                  </span>
+                  {msg.sender === 'agent' ? (
+                    <ReactMarkdown>{msg.text}</ReactMarkdown>
+                  ) : (
+                    msg.text
+                  )}
+                </div>
+              ))}
+              {isTyping && (
+                <div className="chat-bubble agent" role="status" aria-label="AcessiBus está digitando">
+                  <div className="typing-indicator" aria-hidden="true">
+                    <div className="typing-dot"></div>
+                    <div className="typing-dot"></div>
+                    <div className="typing-dot"></div>
+                  </div>
+                </div>
+              )}
+              <div ref={messagesEndRef} />
+            </div>
 
-        <button
-          type="button"
-          className="nav-item heart"
-          onClick={() => setIsModalOpen(true)}
-          aria-label="Configurações de localização"
-        >
-          <svg viewBox="0 0 24 24" fill="none" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-            <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path>
-          </svg>
-          <span className="nav-label">GPS</span>
-        </button>
-      </nav>
+            <form className="chat-input-area" onSubmit={sendMessage}>
+              <label htmlFor="chat-input" className="sr-only">
+                Digite sua mensagem para o AcessiBus
+              </label>
+              <input
+                id="chat-input"
+                type="text"
+                className="chat-input"
+                placeholder="Escreva sua mensagem..."
+                value={chatInput}
+                onChange={e => setChatInput(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="chat-send-btn"
+                aria-label="Enviar mensagem"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                  <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
+                </svg>
+              </button>
+            </form>
+          </>
+        )}
+        {screen === 'settings' && (
+          <SettingsScreen
+            account={credentials}
+            preferences={preferences}
+            onChange={changePreferences}
+            onNewConversation={() => {
+              resetConversation();
+              setAnnouncement('Nova conversa pronta.');
+              setScreen('audio');
+            }}
+            onLogout={logout}
+            location={(
+              <GpsSettings
+                status={gpsStatus}
+                enabled={preferences.gps}
+                onToggle={gps => changePreferences({ gps }, gps ? 'Localização ativada.' : 'Localização desativada.')}
+                advanced={preferences.advancedGps}
+                onSave={advancedGps => changePreferences({ advancedGps }, 'Parâmetros de GPS salvos.')}
+                isMocking={isMocking}
+                onToggleMock={setIsMocking}
+              />
+            )}
+          />
+        )}
+      </main>
+      <p className="sr-only" role="status">{announcement}</p>
+      <AppNavigation screen={screen} onNavigate={setScreen} />
     </div>
   );
 }
