@@ -1,9 +1,14 @@
 from google.adk.agents import Agent
+import asyncio
 import googlemaps
+import httpx
 from typing import Optional, Union
-from datetime import datetime
+from datetime import datetime, timezone
 from dotenv import load_dotenv, find_dotenv
+import math
 import os
+import time
+import unicodedata
 
 # find_dotenv() busca o arquivo .env navegando para as pastas pais até a raiz
 load_dotenv(find_dotenv())
@@ -27,7 +32,169 @@ else:
 # Verifica e carrega as chaves de API do Google Maps para acesso aos serviços
 gmaps = googlemaps.Client(key=API_MAPS)
 
-def obterLocalizacaoAtual(tool_context=None) -> dict:
+# Pool persistente de conexões HTTP/TLS (keep-alive) reutilizado por todas as tools assíncronas
+_http_client: Optional[httpx.AsyncClient] = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=30.0),
+            timeout=httpx.Timeout(12.0, connect=5.0),
+        )
+    return _http_client
+
+
+async def aclose_http_client() -> None:
+    global _http_client
+    if _http_client is not None and not _http_client.is_closed:
+        await _http_client.aclose()
+    _http_client = None
+
+
+def _haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    R = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * R * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+async def _buscar_referencia_proxima_async(
+    lat: float,
+    lng: float,
+    raio_geral: float = 60.0,
+    raio_terminal: float = 150.0,
+    nome_atual: str = "",
+    client: Optional[httpx.AsyncClient] = None,
+) -> Optional[str]:
+    """Usa Places API (New) searchNearby assíncrono com cache geográfico (~11m, 24h) e raio restrito."""
+    from modules.maps_cache import get_cached_nearby, set_cached_nearby
+
+    hit, cached_val = get_cached_nearby(float(lat), float(lng), raio_geral, raio_terminal)
+    if hit:
+        return cached_val
+
+    try:
+        max_radius = max(float(raio_geral), float(raio_terminal))
+        payload = {
+            "includedTypes": [
+                "bus_station",
+                "transit_station",
+                "train_station",
+                "subway_station",
+                "shopping_mall",
+                "university",
+                "hospital",
+                "park",
+                "supermarket",
+                "church",
+                "city_hall",
+                "bank",
+                "pharmacy",
+            ],
+            "locationRestriction": {
+                "circle": {
+                    "center": {"latitude": float(lat), "longitude": float(lng)},
+                    "radius": max_radius,
+                }
+            },
+            "rankPreference": "DISTANCE",
+            "maxResultCount": 5,
+            "languageCode": "pt-BR",
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": API_MAPS,
+            "X-Goog-FieldMask": "places.displayName,places.primaryType,places.types,places.location",
+        }
+
+        http_client = client if client is not None else _get_http_client()
+        resp = await http_client.post(
+            "https://places.googleapis.com/v1/places:searchNearby",
+            headers=headers,
+            json=payload,
+            timeout=6.0,
+        )
+
+        if resp.status_code != 200:
+            return None
+
+        places = resp.json().get("places") or []
+        if not places:
+            set_cached_nearby(float(lat), float(lng), raio_geral, raio_terminal, None)
+            return None
+
+        transit_types = {"bus_station", "transit_station", "train_station", "subway_station"}
+        nome_atual_low = (nome_atual or "").lower()
+
+        def is_valid_name(name: str) -> bool:
+            if not name or len(name.strip()) < 4:
+                return False
+            low = name.strip().lower()
+            if low.startswith(("rua ", "r. ", "av.", "avenida ", "rod.", "estrada ")):
+                return False
+            if nome_atual_low and low in nome_atual_low:
+                return False
+            return True
+
+        def dist_m(place: dict) -> float:
+            loc = place.get("location") or {}
+            if loc.get("latitude") is None or loc.get("longitude") is None:
+                return max_radius + 1
+            return _haversine_m(float(lat), float(lng), float(loc["latitude"]), float(loc["longitude"]))
+
+        for p in places:
+            p_types = set(p.get("types") or [])
+            if p.get("primaryType") in transit_types or (p_types & transit_types):
+                name = (p.get("displayName") or {}).get("text", "")
+                if is_valid_name(name) and dist_m(p) <= raio_terminal:
+                    set_cached_nearby(float(lat), float(lng), raio_geral, raio_terminal, name)
+                    return name
+
+        for p in places:
+            name = (p.get("displayName") or {}).get("text", "")
+            if is_valid_name(name) and dist_m(p) <= raio_geral:
+                set_cached_nearby(float(lat), float(lng), raio_geral, raio_terminal, name)
+                return name
+
+        set_cached_nearby(float(lat), float(lng), raio_geral, raio_terminal, None)
+        return None
+    except Exception as e:
+        print(f"[Places Nearby] erro ao buscar referência próxima: {e}", flush=True)
+        return None
+
+
+def _reverse_geocode_sync(lat: float, lng: float) -> Optional[str]:
+    resultado = gmaps.reverse_geocode(
+        (lat, lng),
+        language="pt-BR",
+        result_type=["street_address", "premise", "route"],
+    )
+    if not resultado:
+        resultado = gmaps.reverse_geocode((lat, lng), language="pt-BR")
+    return resultado[0].get("formatted_address") if resultado else None
+
+
+async def _reverse_geocode_cached_async(lat: float, lng: float) -> Optional[str]:
+    from modules.maps_cache import get_cached_revgeo, set_cached_revgeo
+
+    cached = get_cached_revgeo(float(lat), float(lng))
+    if cached:
+        return cached
+    try:
+        addr = await asyncio.to_thread(_reverse_geocode_sync, float(lat), float(lng))
+        if addr:
+            set_cached_revgeo(float(lat), float(lng), addr)
+        return addr
+    except Exception as e:
+        print(f"Erro no reverse_geocode: {e}", flush=True)
+        return None
+
+
+async def obterLocalizacaoAtual(tool_context=None) -> dict:
     """Obtém a localização atual real do usuário a partir do GPS do dispositivo."""
     print("Buscando localização atual do usuário via GPS...", flush=True)
     if not tool_context or not hasattr(tool_context, "state"):
@@ -45,93 +212,1000 @@ def obterLocalizacaoAtual(tool_context=None) -> dict:
             "erro": "Localização GPS ainda não recebida do dispositivo. Pergunte ao usuário onde ele está (endereço ou ponto de referência e cidade). NUNCA assuma um local padrão como São Paulo."
         }
 
-    try:
-        resultado = gmaps.reverse_geocode((lat, lng), language="pt-BR")
-        if resultado:
-            primeiro = resultado[0]
-            return {
-                "disponivel": True,
-                "lat": lat,
-                "lng": lng,
-                "place_id": primeiro.get("place_id"),
-                "endereco": primeiro.get("formatted_address", f"{lat}, {lng}")
+    endereco_res, referencia = await asyncio.gather(
+        _reverse_geocode_cached_async(float(lat), float(lng)),
+        _buscar_referencia_proxima_async(float(lat), float(lng), raio_geral=50.0, raio_terminal=50.0),
+    )
+    endereco = endereco_res or f"{lat},{lng}"
+    if referencia and referencia.lower() in endereco.lower():
+        referencia = None
+
+    accuracy = tool_context.state.get("user_accuracy")
+    print(f"GPS resolvido: ({lat}, {lng}) -> {endereco} (ref: {referencia}, acc: {accuracy})", flush=True)
+    resp_loc = {
+        "disponivel": True,
+        "coordenadas_origem": f"{lat},{lng}",
+        "endereco": endereco,
+    }
+    if referencia:
+        resp_loc["ponto_referencia_proximo"] = referencia
+    if accuracy is not None and float(accuracy) > 80.0:
+        resp_loc["precisao_gps_baixa"] = True
+        resp_loc["precisao_metros"] = int(round(float(accuracy)))
+        resp_loc["aviso_precisao"] = (
+            "O sinal do GPS está com precisão baixa neste momento; avise o usuário de forma natural e peça para confirmar se está próximo desse endereço."
+        )
+    return resp_loc
+
+
+def _build_waypoint(value: str) -> dict:
+    """Converte 'lat,lng' ou place_id para o formato Waypoint da Routes API v2."""
+    if "," in value:
+        lat_str, lng_str = value.split(",", 1)
+        return {
+            "location": {
+                "latLng": {
+                    "latitude": float(lat_str.strip()),
+                    "longitude": float(lng_str.strip()),
+                }
             }
-        return {
-            "disponivel": True,
-            "lat": lat,
-            "lng": lng,
-            "endereco": f"{lat}, {lng}"
         }
-    except Exception as e:
-        print(f"Erro no reverse_geocode: {e}", flush=True)
-        return {
-            "disponivel": True,
-            "lat": lat,
-            "lng": lng,
-            "endereco": f"{lat}, {lng}"
-        }
+    return {"placeId": value}
 
 
-def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
+async def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
     print(f"Buscando place id para: {endereco}", flush=True)
+    user_lat = None
+    user_lng = None
+    user_id = None
+    if tool_context and hasattr(tool_context, "state"):
+        user_id = tool_context.state.get("_user_id")
+        u_lat = tool_context.state.get("user_lat")
+        u_lng = tool_context.state.get("user_lng")
+        if u_lat is not None and u_lng is not None and not (u_lat == 0 and u_lng == 0):
+            user_lat = float(u_lat)
+            user_lng = float(u_lng)
+
+    # 0. Verifica primeiro nos favoritos salvos do usuário (SQLite local, custo zero de API!)
+    if user_id:
+        from modules.favorites import find_favorite
+        fav = await asyncio.to_thread(find_favorite, str(user_id), endereco)
+        if fav:
+            if fav.get("place_id"):
+                print(f"[Favoritos] '{endereco}' -> '{fav['alias']}' (place_id={fav['place_id']})", flush=True)
+                return fav["place_id"]
+            if fav.get("lat") is not None and fav.get("lng") is not None:
+                coords = f"{fav['lat']},{fav['lng']}"
+                print(f"[Favoritos] '{endereco}' -> '{fav['alias']}' ({coords})", flush=True)
+                return coords
+
+    from modules.maps_cache import get_cached_place_id, set_cached_place_id
+
+    cached_pid = get_cached_place_id(endereco, user_lat, user_lng)
+    if cached_pid:
+        print(f"[MapsCache] Place ID em cache para '{endereco}' -> {cached_pid}", flush=True)
+        return cached_pid
+
+    # 1. Tenta Places API (New) assíncrona
+    try:
+        payload = {
+            "textQuery": endereco,
+            "languageCode": "pt-BR",
+            "regionCode": "BR",
+            "maxResultCount": 1,
+        }
+        if user_lat is not None and user_lng is not None:
+            payload["locationBias"] = {
+                "circle": {
+                    "center": {"latitude": user_lat, "longitude": user_lng},
+                    "radius": 15000.0,
+                }
+            }
+
+        resp = await _get_http_client().post(
+            "https://places.googleapis.com/v1/places:searchText",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": API_MAPS,
+                "X-Goog-FieldMask": "places.id,places.displayName,places.formattedAddress",
+            },
+            json=payload,
+            timeout=10.0,
+        )
+        if resp.status_code == 200:
+            places = resp.json().get("places") or []
+            if places and places[0].get("id"):
+                place_id = places[0]["id"]
+                name = places[0].get("displayName", {}).get("text", endereco)
+                set_cached_place_id(endereco, user_lat, user_lng, place_id)
+                print(f"[Places API New] '{endereco}' -> {name} ({place_id})", flush=True)
+                return place_id
+        else:
+            print(f"[Places API New] status {resp.status_code}, usando fallback Geocoding: {resp.text[:200]}", flush=True)
+    except Exception as e:
+        print(f"[Places API New] erro ({e}), usando fallback Geocoding...", flush=True)
+
+    # 2. Fallback automático para Geocoding API (em threadpool para não bloquear event loop)
     try:
         geocode_kwargs = {
             "region": "br",
             "language": "pt-BR",
         }
+        if user_lat is not None and user_lng is not None:
+            delta = 0.15
+            geocode_kwargs["bounds"] = {
+                "southwest": {"lat": user_lat - delta, "lng": user_lng - delta},
+                "northeast": {"lat": user_lat + delta, "lng": user_lng + delta},
+            }
 
-        # Usa a localização real do usuário como viés geográfico (bounds ~15km)
-        # para evitar que endereços genéricos caiam no centro de São Paulo
-        if tool_context and hasattr(tool_context, "state"):
-            user_lat = tool_context.state.get("user_lat")
-            user_lng = tool_context.state.get("user_lng")
-            if user_lat is not None and user_lng is not None and not (user_lat == 0 and user_lng == 0):
-                delta = 0.15
-                geocode_kwargs["bounds"] = {
-                    "southwest": {"lat": user_lat - delta, "lng": user_lng - delta},
-                    "northeast": {"lat": user_lat + delta, "lng": user_lng + delta},
-                }
-
-        resultadoGeocode = gmaps.geocode(endereco, **geocode_kwargs)
-
+        resultadoGeocode = await asyncio.to_thread(gmaps.geocode, endereco, **geocode_kwargs)
         if not resultadoGeocode:
             return None
-
-        return resultadoGeocode[0]['place_id']
+        place_id = resultadoGeocode[0]['place_id']
+        set_cached_place_id(endereco, user_lat, user_lng, place_id)
+        return place_id
     except Exception as e:
         print(f"Erro no geocoding: {e}")
         return None
 
 
-def buscarHorarios(id_origem: str, id_destino: str, horario_partida: Optional[str] = None, tool_context=None) -> Optional[Union[list, str]]:
-    try:
-        print("Buscando horários de transporte público...", flush=True)
-        if not horario_partida:
-            horario_partida = datetime.now()
+def _bearing_deg(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lng2 - lng1)
+    x = math.sin(dl) * math.cos(p2)
+    y = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(x, y)) + 360.0) % 360.0
 
-        # Permite usar coordenadas "lat,lng" ou place_id diretamente
+
+def _relative_direction_pt(delta_deg: float) -> str:
+    """Converte ângulo relativo (-180..+180) em orientação falada natural."""
+    if abs(delta_deg) <= 25:
+        return "bem à sua frente"
+    if 25 < delta_deg <= 70:
+        return "levemente à sua direita"
+    if 70 < delta_deg <= 125:
+        return "à sua direita"
+    if -70 <= delta_deg < -25:
+        return "levemente à sua esquerda"
+    if -125 <= delta_deg < -70:
+        return "à sua esquerda"
+    return "atrás de você (dê meia-volta)"
+
+
+async def _compute_route_distance_eta_async(
+    lat1: float, lng1: float, lat2: float, lng2: float, travel_mode: str = "DRIVE"
+) -> Optional[dict]:
+    """Calcula distância real pelo trajeto das ruas e tempo estimado via Routes API v2 assíncrona."""
+    try:
+        body: dict = {
+            "origin": {"location": {"latLng": {"latitude": float(lat1), "longitude": float(lng1)}}},
+            "destination": {"location": {"latLng": {"latitude": float(lat2), "longitude": float(lng2)}}},
+            "travelMode": travel_mode,
+            "languageCode": "pt-BR",
+            "units": "METRIC",
+        }
+        if travel_mode == "DRIVE":
+            use_traffic = (os.getenv("ROUTES_TRAFFIC_AWARE", "false") or "false").lower() == "true"
+            body["routingPreference"] = "TRAFFIC_AWARE" if use_traffic else "TRAFFIC_UNAWARE"
+
+        resp = await _get_http_client().post(
+            "https://routes.googleapis.com/directions/v2:computeRoutes",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": API_MAPS,
+                "X-Goog-FieldMask": "routes.distanceMeters,routes.duration,routes.localizedValues",
+            },
+            json=body,
+            timeout=8.0,
+        )
+        if resp.status_code == 200:
+            routes = resp.json().get("routes") or []
+            if routes:
+                r0 = routes[0]
+                loc = r0.get("localizedValues") or {}
+                raw_dur = r0.get("duration", "")
+                dur_sec = None
+                if isinstance(raw_dur, str) and raw_dur.endswith("s"):
+                    try:
+                        dur_sec = int(float(raw_dur[:-1]))
+                    except ValueError:
+                        dur_sec = None
+                return {
+                    "distancia_metros": r0.get("distanceMeters"),
+                    "distancia_texto": (loc.get("distance") or {}).get("text"),
+                    "tempo_estimado": (loc.get("duration") or {}).get("text"),
+                    "duracao_segundos": dur_sec,
+                }
+    except Exception as e:
+        print(f"[Routes Distance] erro ({travel_mode}): {e}", flush=True)
+    return None
+
+
+def _apply_leg_to_state(state: dict, leg: dict, leg_index: int) -> None:
+    """Ativa uma perna de ônibus (baldeação) no state da sessão e zera a máquina de alertas."""
+    state["current_leg_index"] = leg_index
+    state["current_line"] = leg.get("linha") or ""
+    state["predicted_leg_sec"] = leg.get("predicted_leg_sec")
+    state["target_lat"] = leg["target_lat"]
+    state["target_lng"] = leg["target_lng"]
+    state["target_stop_name"] = leg["target_stop_name"]
+    state["alert_stage"] = 0
+    state["min_distance_seen"] = None
+    state["overshoot_alerted"] = False
+    state["boarding_arrived_alerted"] = False
+    state["boarded_at_ts"] = None
+    state["telemetry_recorded"] = False
+    state.pop("_last_status_route", None)
+
+    if leg.get("target_arrival_time"):
+        state["target_arrival_time"] = leg["target_arrival_time"]
+    else:
+        state.pop("target_arrival_time", None)
+
+    if leg.get("boarding_lat") is not None and leg.get("boarding_lng") is not None:
+        state["boarding_lat"] = leg["boarding_lat"]
+        state["boarding_lng"] = leg["boarding_lng"]
+        state["boarding_stop_name"] = leg.get("boarding_stop_name") or "ponto de embarque"
+        state["trip_phase"] = "boarding"
+    else:
+        state["trip_phase"] = "in_transit"
+
+
+def _strip_accents(text: str) -> str:
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", (text or "").lower())
+        if unicodedata.category(ch) != "Mn"
+    )
+
+
+async def buscarHistoricoConversa(termo: str, limite: int = 5, tool_context=None) -> dict:
+    """Busca mensagens antigas no histórico completo salvo da conversa atual (útil quando algo saiu da janela recente)."""
+    if not tool_context or not hasattr(tool_context, "state"):
+        return {"encontrado": False, "erro": "Sessão indisponível."}
+
+    st = tool_context.state
+    user_id = st.get("_user_id")
+    session_id = st.get("_session_id")
+    if not user_id or not session_id:
+        return {"encontrado": False, "erro": "Identificador da sessão não disponível."}
+
+    q = _strip_accents(termo).strip()
+    if len(q) < 2:
+        return {"encontrado": False, "erro": "Informe um termo com pelo menos 2 caracteres para buscar no histórico."}
+
+    from modules.persistence import load_session_history
+    saved = await asyncio.to_thread(load_session_history, str(user_id), str(session_id))
+    messages = saved.get("messages", []) if isinstance(saved, dict) else (saved if isinstance(saved, list) else [])
+
+    tokens = [tok for tok in q.split() if len(tok) >= 2]
+    matches = []
+    for idx, msg in enumerate(messages):
+        u_txt = str(msg.get("user", ""))
+        a_txt = str(msg.get("agent", ""))
+        combined = _strip_accents(f"{u_txt} {a_txt}")
+        if q in combined or (tokens and all(tok in combined for tok in tokens)):
+            matches.append({
+                "turno": idx + 1,
+                "usuario": u_txt[:220],
+                "assistente": a_txt[:350],
+            })
+
+    max_res = max(1, min(10, int(limite or 5)))
+    # Retorna as ocorrências mais recentes primeiro
+    recent_matches = list(reversed(matches[-max_res:]))
+    return {
+        "encontrado": bool(recent_matches),
+        "termo": termo,
+        "total_encontrado": len(matches),
+        "resultados": recent_matches,
+    }
+
+
+async def salvarLocalFavorito(apelido: str, endereco: Optional[str] = None, tool_context=None) -> dict:
+    """Salva um local favorito do usuário (ex: 'Casa', 'Trabalho', 'ASAC'). Se endereco não for informado, usa o GPS atual."""
+    if not tool_context or not hasattr(tool_context, "state"):
+        return {"ok": False, "erro": "Sessão indisponível."}
+
+    st = tool_context.state
+    user_id = str(st.get("_user_id") or "admin")
+    lat = None
+    lng = None
+    place_id = None
+    resolved_addr = (endereco or "").strip()
+
+    if not resolved_addr:
+        u_lat = st.get("user_lat")
+        u_lng = st.get("user_lng")
+        if u_lat is None or u_lng is None or (u_lat == 0 and u_lng == 0):
+            return {"ok": False, "erro": "GPS atual indisponível. Informe o endereço para salvar o favorito."}
+        lat = float(u_lat)
+        lng = float(u_lng)
+        resolved_addr = (await _reverse_geocode_cached_async(lat, lng)) or f"{lat},{lng}"
+    else:
+        pid = await buscarPlaceId(resolved_addr, tool_context=tool_context)
+        if pid and "," not in pid:
+            place_id = pid
+
+    from modules.favorites import save_favorite
+    try:
+        saved = await asyncio.to_thread(
+            save_favorite,
+            user_id=user_id,
+            alias=apelido,
+            address=resolved_addr,
+            lat=lat,
+            lng=lng,
+            place_id=place_id,
+        )
+        return {"ok": True, "favorito": saved}
+    except Exception as e:
+        return {"ok": False, "erro": str(e)}
+
+
+async def listarLocaisFavoritos(tool_context=None) -> dict:
+    """Lista todos os locais favoritos salvos pelo usuário (ex: Casa, Trabalho, ASAC)."""
+    user_id = str((tool_context.state.get("_user_id") if tool_context and hasattr(tool_context, "state") else None) or "admin")
+    from modules.favorites import list_favorites
+    items = await asyncio.to_thread(list_favorites, user_id)
+    return {"total": len(items), "favoritos": items}
+
+
+async def removerLocalFavorito(apelido: str, tool_context=None) -> dict:
+    """Remove um local favorito salvo pelo apelido."""
+    user_id = str((tool_context.state.get("_user_id") if tool_context and hasattr(tool_context, "state") else None) or "admin")
+    from modules.favorites import delete_favorite
+    removed = await asyncio.to_thread(delete_favorite, user_id, apelido)
+    return {"ok": removed, "apelido": apelido}
+
+
+async def listarViagensRecentes(limite: int = 5, tool_context=None) -> dict:
+    """Lista os últimos trajetos calculados pelo usuário (útil para repetir ou planejar a volta)."""
+    user_id = str((tool_context.state.get("_user_id") if tool_context and hasattr(tool_context, "state") else None) or "admin")
+    from modules.db import list_recent_trips
+    trips = await asyncio.to_thread(list_recent_trips, user_id, limite)
+    return {"total": len(trips), "viagens": trips}
+
+
+async def planejarVolta(preferencia: str = "LESS_WALKING", tool_context=None) -> dict:
+    """Inverte automaticamente o último trajeto do usuário para voltar ao ponto de origem (ex: 'como eu volto de onde vim?')."""
+    user_id = str((tool_context.state.get("_user_id") if tool_context and hasattr(tool_context, "state") else None) or "admin")
+    from modules.db import get_last_trip
+    last = await asyncio.to_thread(get_last_trip, user_id)
+    if not last or last.get("origin_lat") is None or last.get("origin_lng") is None:
+        return {
+            "disponivel": False,
+            "erro": "Ainda não há uma viagem recente salva para inverter. Pergunte ao usuário para onde ele deseja voltar.",
+        }
+
+    # Origem da volta: GPS atual (se disponível), senão destino da última viagem
+    origem = None
+    if tool_context and hasattr(tool_context, "state"):
+        u_lat = tool_context.state.get("user_lat")
+        u_lng = tool_context.state.get("user_lng")
+        if u_lat is not None and u_lng is not None and not (u_lat == 0 and u_lng == 0):
+            origem = f"{u_lat},{u_lng}"
+    if not origem:
+        if last.get("dest_lat") is not None and last.get("dest_lng") is not None:
+            origem = f"{last['dest_lat']},{last['dest_lng']}"
+        else:
+            return {"disponivel": False, "erro": "GPS atual indisponível para calcular a rota de volta."}
+
+    destino = f"{last['origin_lat']},{last['origin_lng']}"
+    rota = await buscarHorarios(origem, destino, preferencia=preferencia, tool_context=tool_context)
+    if not rota:
+        return {"disponivel": False, "erro": "Não foi possível calcular uma rota de volta no momento."}
+    if isinstance(rota, dict):
+        rota["volta_para"] = last.get("origin_label", "origem anterior")
+    return rota
+
+
+async def avancarProximaEtapa(tool_context=None) -> dict:
+    """Avança manualmente o acompanhamento de viagem para o próximo ônibus em rotas com baldeação."""
+    if not tool_context or not hasattr(tool_context, "state"):
+        return {"ok": False, "erro": "Sessão indisponível."}
+
+    st = tool_context.state
+    legs = st.get("transit_legs") or []
+    idx = int(st.get("current_leg_index", 0))
+    if not legs or idx + 1 >= len(legs):
+        return {"ok": False, "mensagem": "Não há próxima etapa de baldeação nesta viagem."}
+
+    next_leg = legs[idx + 1]
+    _apply_leg_to_state(st, next_leg, idx + 1)
+    return {
+        "ok": True,
+        "etapa_atual": idx + 2,
+        "total_etapas": len(legs),
+        "linha": next_leg.get("linha", ""),
+        "ponto_embarque": next_leg.get("boarding_stop_name", ""),
+        "ponto_descida": next_leg.get("target_stop_name", ""),
+    }
+
+
+async def consultarItinerarioUrbes(linha: str, filtro_rua: Optional[str] = None) -> dict:
+    """Consulta terminal, plataforma, ponto de embarque e ruas do itinerário oficial da Urbes (Sorocaba)."""
+    from modules.urbes import get_urbes_itinerary
+    info = await asyncio.to_thread(get_urbes_itinerary, linha)
+    if not info:
+        return {
+            "encontrada": False,
+            "erro": f"Não encontrei o itinerário da linha '{linha}' na Urbes (Sorocaba).",
+        }
+
+    resultado = {
+        "encontrada": True,
+        "fonte": info["fonte"],
+        "linha": info["linha"],
+        "nome_linha": info["nome_linha"],
+        "terminal": info.get("terminal", ""),
+        "plataforma": info.get("plataforma", ""),
+        "ponto": info.get("ponto", ""),
+        "empresa": info.get("empresa", ""),
+    }
+
+    if filtro_rua and filtro_rua.strip():
+        q = filtro_rua.strip().lower()
+        match_ida = [r for r in info.get("ruas_ida", []) if q in r.lower()]
+        match_volta = [r for r in info.get("ruas_volta", []) if q in r.lower()]
+        resultado["passa_no_local"] = bool(match_ida or match_volta)
+        resultado["trechos_ida"] = match_ida[:5]
+        resultado["trechos_volta"] = match_volta[:5]
+    else:
+        resultado["sentido_ida"] = info.get("sentido_ida", "")
+        resultado["principais_vias_ida"] = info.get("ruas_ida", [])[:12]
+        resultado["sentido_volta"] = info.get("sentido_volta", "")
+        resultado["principais_vias_volta"] = info.get("ruas_volta", [])[:12]
+
+    return resultado
+
+
+async def orientarDirecaoPonto(tool_context=None) -> dict:
+    """Informa para qual lado o usuário deve virar (frente, direita, esquerda, atrás) para ir até o ponto de embarque, priorizando trajetória real de movimento sobre a bússola."""
+    if not tool_context or not hasattr(tool_context, "state"):
+        return {"disponivel": False, "erro": "Sessão sem dados de GPS."}
+
+    st = tool_context.state
+    u_lat = st.get("user_lat")
+    u_lng = st.get("user_lng")
+    if u_lat is None or u_lng is None or (u_lat == 0 and u_lng == 0):
+        return {"disponivel": False, "erro": "Localização GPS do usuário ainda não disponível."}
+
+    dest_lat = st.get("boarding_lat") or st.get("target_lat")
+    dest_lng = st.get("boarding_lng") or st.get("target_lng")
+    dest_nome = st.get("boarding_stop_name") or st.get("target_stop_name") or "ponto de ônibus"
+    if dest_lat is None or dest_lng is None:
+        return {"disponivel": False, "erro": "Nenhum ponto de embarque definido ainda. Calcule uma rota primeiro."}
+
+    alvo_bearing = _bearing_deg(float(u_lat), float(u_lng), float(dest_lat), float(dest_lng))
+    dist_reta = int(_haversine_m(float(u_lat), float(u_lng), float(dest_lat), float(dest_lng)))
+    walk_info = await _compute_route_distance_eta_async(float(u_lat), float(u_lng), float(dest_lat), float(dest_lng), travel_mode="WALK")
+
+    now = time.time()
+    mov_bearing = st.get("movement_bearing")
+    mov_ts = float(st.get("movement_ts") or 0)
+    compass = st.get("user_heading")
+
+    fonte_orientacao = None
+    ref_heading = None
+    observacao = None
+
+    if mov_bearing is not None and (now - mov_ts) <= 45.0:
+        ref_heading = float(mov_bearing)
+        fonte_orientacao = "trajetoria_movimento"
+        if compass is not None:
+            diff_sensors = abs(((float(compass) - ref_heading + 180.0) % 360.0) - 180.0)
+            if diff_sensors > 45.0:
+                observacao = "A bússola do celular apresentou desvio, então a orientação foi confirmada pela sua trajetória real de caminhada."
+    elif compass is not None:
+        ref_heading = float(compass)
+        fonte_orientacao = "bussola_celular"
+        observacao = "Orientação baseada na bússola (parado). Se quiser maior precisão, dê alguns passos para confirmar pela trajetória."
+
+    res = {
+        "disponivel": True,
+        "ponto_alvo": dest_nome,
+        "distancia_caminhada": walk_info["distancia_texto"] if walk_info and walk_info.get("distancia_texto") else f"{dist_reta} metros",
+        "tempo_caminhada": walk_info["tempo_estimado"] if walk_info and walk_info.get("tempo_estimado") else None,
+    }
+
+    if ref_heading is not None:
+        delta = ((alvo_bearing - ref_heading + 180.0) % 360.0) - 180.0
+        res["direcao_relativa"] = _relative_direction_pt(delta)
+        res["angulo_ajuste_graus"] = int(round(delta))
+        res["fonte_orientacao"] = fonte_orientacao
+        if observacao:
+            res["observacao"] = observacao
+    else:
+        res["direcao_relativa"] = "indisponivel"
+        res["observacao"] = "Bússola indisponível e ainda sem deslocamento suficiente. Caminhe alguns metros para detectar sua direção."
+
+    return res
+
+
+async def statusViagem(tool_context=None) -> dict:
+    """Informa onde o usuário está agora e a distância real pelo trajeto das ruas (não linha reta) e tempo estimado até o ponto de descida."""
+    if not tool_context or not hasattr(tool_context, "state"):
+        return {"disponivel": False, "erro": "Sessão sem dados de viagem."}
+
+    st = tool_context.state
+    u_lat = st.get("user_lat")
+    u_lng = st.get("user_lng")
+    if u_lat is None or u_lng is None or (u_lat == 0 and u_lng == 0):
+        return {"disponivel": False, "erro": "Localização GPS atual indisponível."}
+
+    t_lat = st.get("target_lat")
+    t_lng = st.get("target_lng")
+    t_nome = st.get("target_stop_name") or "ponto de descida"
+
+    from modules.maps_cache import record_route_status_hit, record_route_status_miss
+
+    if t_lat is None or t_lng is None:
+        endereco_atual = await _reverse_geocode_cached_async(float(u_lat), float(u_lng))
+        return {
+            "disponivel": True,
+            "viagem_ativa": False,
+            "local_atual": endereco_atual or f"{u_lat},{u_lng}",
+            "mensagem": "Nenhum destino de viagem definido ainda.",
+        }
+
+    now_ts = time.time()
+    last_sr = st.get("_last_status_route")
+    use_cached_route = (
+        isinstance(last_sr, dict)
+        and last_sr.get("target_lat") == t_lat
+        and last_sr.get("target_lng") == t_lng
+        and (now_ts - float(last_sr.get("ts", 0))) < 45.0
+        and _haversine_m(float(u_lat), float(u_lng), float(last_sr["lat"]), float(last_sr["lng"])) < 100.0
+    )
+
+    if use_cached_route:
+        record_route_status_hit()
+        endereco_atual = await _reverse_geocode_cached_async(float(u_lat), float(u_lng))
+        route_info = last_sr.get("route_info")
+    else:
+        record_route_status_miss()
+        endereco_atual, route_info = await asyncio.gather(
+            _reverse_geocode_cached_async(float(u_lat), float(u_lng)),
+            _compute_route_distance_eta_async(float(u_lat), float(u_lng), float(t_lat), float(t_lng), travel_mode="DRIVE"),
+        )
+        if route_info:
+            st["_last_status_route"] = {
+                "ts": now_ts,
+                "lat": float(u_lat),
+                "lng": float(u_lng),
+                "target_lat": t_lat,
+                "target_lng": t_lng,
+                "route_info": route_info,
+            }
+
+    dist_reta = int(_haversine_m(float(u_lat), float(u_lng), float(t_lat), float(t_lng)))
+    dist_m = route_info["distancia_metros"] if route_info and route_info.get("distancia_metros") is not None else dist_reta
+
+    tempo_onibus = None
+    if route_info and route_info.get("duracao_segundos") is not None:
+        if dist_m > 500:
+            from modules.db import get_empirical_line_factor
+            fator = await asyncio.to_thread(get_empirical_line_factor, str(st.get("current_line") or ""), 1.3)
+        else:
+            fator = 1.0
+        mins = max(1, int(round((route_info["duracao_segundos"] * fator) / 60.0)))
+        tempo_onibus = f"cerca de {mins} minuto" if mins == 1 else f"cerca de {mins} minutos"
+
+    legs = st.get("transit_legs") or []
+    idx = int(st.get("current_leg_index", 0))
+    resp_status = {
+        "disponivel": True,
+        "viagem_ativa": True,
+        "fase_viagem": "caminhando_para_embarque" if st.get("trip_phase") == "boarding" else "no_onibus",
+        "local_atual": endereco_atual or f"{u_lat},{u_lng}",
+        "ponto_descida": t_nome,
+        "distancia_trajeto": route_info["distancia_texto"] if route_info and route_info.get("distancia_texto") else f"{dist_reta} metros",
+        "distancia_metros_trajeto": dist_m,
+        "tempo_estimado_onibus": tempo_onibus or (route_info["tempo_estimado"] if route_info else None),
+        "tempo_transito_direto": route_info["tempo_estimado"] if route_info else None,
+        "calculo": "trajeto_real_com_transito" if route_info else "linha_reta_fallback",
+    }
+    if len(legs) > 1:
+        resp_status["etapa_baldeacao"] = f"{idx + 1} de {len(legs)}"
+    if st.get("target_arrival_time"):
+        resp_status["horario_previsto_chegada"] = st["target_arrival_time"]
+    return resp_status
+
+
+async def consultarHorariosUrbes(linha: str) -> dict:
+    """Consulta a tabela oficial de horários da Urbes (Sorocaba) para uma linha específica (com cache de 24h)."""
+    from modules.urbes import get_urbes_line_schedule
+    res = await asyncio.to_thread(get_urbes_line_schedule, linha)
+    if not res:
+        return {
+            "encontrada": False,
+            "erro": f"Não encontrei a linha '{linha}' na tabela oficial da Urbes (Sorocaba).",
+        }
+    return {"encontrada": True, **res}
+
+
+async def _enrich_transit_step_async(step: dict, client: httpx.AsyncClient) -> tuple[dict, Optional[dict]]:
+    """Enriquece um passo TRANSIT em paralelo (Places Nearby embarque/desembarque + Urbes horários/itinerário)."""
+    from modules.maps_cache import is_raw_street_address, record_nearby_skipped
+    from modules.urbes import get_urbes_line_schedule, get_urbes_itinerary
+
+    step_dur = (step.get("localizedValues") or {}).get("staticDuration", {}).get("text", "")
+    td = step.get("transitDetails") or {}
+    sd = td.get("stopDetails") or {}
+
+    dep_stop_obj = sd.get("departureStop") or {}
+    dep_stop = dep_stop_obj.get("name", "")
+    dep_latlng = (dep_stop_obj.get("location") or {}).get("latLng") or {}
+
+    arr_stop_obj = sd.get("arrivalStop") or {}
+    arr_stop = arr_stop_obj.get("name", "")
+    arr_latlng = (arr_stop_obj.get("location") or {}).get("latLng") or {}
+
+    line = td.get("transitLine") or {}
+    line_name = line.get("nameShort") or line.get("name") or ""
+    td_loc = td.get("localizedValues") or {}
+    dep_time = ((td_loc.get("departureTime") or {}).get("time") or {}).get("text", "")
+    arr_time = ((td_loc.get("arrivalTime") or {}).get("time") or {}).get("text", "")
+
+    async def _noop():
+        return None
+
+    # Dispara todas as consultas independentes EM PARALELO
+    if dep_latlng.get("latitude") is not None and is_raw_street_address(dep_stop):
+        dep_ref_task = _buscar_referencia_proxima_async(
+            dep_latlng["latitude"], dep_latlng["longitude"], raio_geral=60.0, raio_terminal=150.0, nome_atual=dep_stop, client=client
+        )
+    else:
+        if dep_latlng.get("latitude") is not None:
+            record_nearby_skipped()
+        dep_ref_task = _noop()
+
+    if arr_latlng.get("latitude") is not None and is_raw_street_address(arr_stop):
+        arr_ref_task = _buscar_referencia_proxima_async(
+            arr_latlng["latitude"], arr_latlng["longitude"], raio_geral=60.0, raio_terminal=150.0, nome_atual=arr_stop, client=client
+        )
+    else:
+        if arr_latlng.get("latitude") is not None:
+            record_nearby_skipped()
+        arr_ref_task = _noop()
+
+    urbes_sched_task = asyncio.to_thread(get_urbes_line_schedule, line_name) if line_name else _noop()
+    urbes_itin_task = asyncio.to_thread(get_urbes_itinerary, line_name) if line_name else _noop()
+
+    dep_ref, arr_ref, urbes_info, itin_info = await asyncio.gather(
+        dep_ref_task, arr_ref_task, urbes_sched_task, urbes_itin_task
+    )
+
+    # Normaliza código da linha pelo código oficial da Urbes (ex: GTFS 'T30' -> '30')
+    official_line = (urbes_info or {}).get("linha") or (itin_info or {}).get("linha")
+    if official_line:
+        line_name = official_line
+
+    passo_onibus: dict = {
+        "modo": "ONIBUS",
+        "linha": line_name,
+        "sentido": td.get("headsign", ""),
+        "ponto_embarque": dep_stop,
+        "horario_embarque": dep_time,
+        "ponto_desembarque": arr_stop,
+        "horario_desembarque": arr_time,
+        "numero_paradas": td.get("stopCount"),
+        "duracao": step_dur,
+    }
+    if dep_ref and dep_ref.lower() not in dep_stop.lower():
+        passo_onibus["referencia_embarque"] = dep_ref
+    if arr_ref and arr_ref.lower() not in arr_stop.lower():
+        passo_onibus["referencia_desembarque"] = arr_ref
+    if urbes_info:
+        horarios_urbes: dict = {
+            "tipo_dia": urbes_info["tipo_dia"],
+            "proximas_saidas": urbes_info["proximas_saidas"],
+        }
+        if urbes_info.get("feriado"):
+            horarios_urbes["feriado"] = urbes_info["feriado"]
+        passo_onibus["horarios_oficiais_urbes"] = horarios_urbes
+    if itin_info:
+        plat = (itin_info.get("plataforma") or "").strip()
+        ponto = (itin_info.get("ponto") or "").strip()
+        if plat and plat != "-":
+            passo_onibus["plataforma_urbes"] = plat
+        if ponto and ponto != "-":
+            passo_onibus["ponto_urbes"] = ponto
+
+    # Consulta telemetria histórica anonimizada (mediana ponderada com decaimento 14d, P25–P75 e fallback por velocidade da linha)
+    try:
+        from modules.db import get_empirical_segment_eta
+        from modules.urbes import _get_current_day_key
+        now_local = datetime.now()
+        day_type, _ = _get_current_day_key(now_local)
+        emp = await asyncio.to_thread(
+            get_empirical_segment_eta,
+            line_name,
+            dep_stop,
+            arr_stop,
+            day_type,
+            now_local.hour,
+            step.get("distanceMeters"),
+        )
+        if emp:
+            if emp["p25_min"] != emp["p75_min"]:
+                passo_onibus["tempo_real_historico"] = (
+                    f"normalmente entre {emp['p25_min']} e {emp['p75_min']} minutos "
+                    f"(mediana {emp['median_min']} min, baseado em {emp['samples']} viagens reais)"
+                )
+            else:
+                passo_onibus["tempo_real_historico"] = (
+                    f"cerca de {emp['median_min']} minutos (baseado em {emp['samples']} viagens reais)"
+                )
+    except Exception:
+        pass
+
+    raw_step_dur = step.get("staticDuration", "")
+    predicted_sec = None
+    if isinstance(raw_step_dur, str) and raw_step_dur.endswith("s"):
+        try:
+            predicted_sec = int(float(raw_step_dur[:-1]))
+        except ValueError:
+            predicted_sec = None
+
+    leg_meta = None
+    if arr_latlng.get("latitude") is not None:
+        stop_label = arr_ref if (arr_ref and is_raw_street_address(arr_stop)) else (arr_stop or "ponto de descida")
+        leg_meta = {
+            "linha": line_name,
+            "predicted_leg_sec": predicted_sec,
+            "boarding_stop_name": dep_ref or dep_stop,
+            "boarding_lat": dep_latlng.get("latitude"),
+            "boarding_lng": dep_latlng.get("longitude"),
+            "target_stop_name": stop_label,
+            "target_lat": arr_latlng["latitude"],
+            "target_lng": arr_latlng["longitude"],
+            "target_arrival_time": arr_time or None,
+        }
+
+    return passo_onibus, leg_meta
+
+
+def _summarize_alternative_route(route: dict) -> Optional[dict]:
+    """Resume a rota alternativa (Plano B) sem chamadas extras de rede."""
+    leg = (route.get("legs") or [{}])[0]
+    loc_vals = route.get("localizedValues") or {}
+    steps = leg.get("steps") or []
+    linhas = []
+    for step in steps:
+        if step.get("travelMode") != "TRANSIT":
+            continue
+        td = step.get("transitDetails") or {}
+        sd = td.get("stopDetails") or {}
+        line = td.get("transitLine") or {}
+        td_loc = td.get("localizedValues") or {}
+        linhas.append({
+            "linha": line.get("nameShort") or line.get("name") or "",
+            "sentido": td.get("headsign", ""),
+            "ponto_embarque": (sd.get("departureStop") or {}).get("name", ""),
+            "horario_embarque": ((td_loc.get("departureTime") or {}).get("time") or {}).get("text", ""),
+            "ponto_desembarque": (sd.get("arrivalStop") or {}).get("name", ""),
+        })
+    if not linhas:
+        return None
+    return {
+        "duracao_total": (loc_vals.get("duration") or {}).get("text", route.get("duration")),
+        "distancia_total": (loc_vals.get("distance") or {}).get("text", f"{route.get('distanceMeters', 0)} m"),
+        "total_baldeacoes": max(0, len(linhas) - 1),
+        "onibus": linhas,
+    }
+
+
+async def buscarHorarios(
+    id_origem: str,
+    id_destino: str,
+    horario_partida: Optional[str] = None,
+    preferencia: str = "LESS_WALKING",
+    tool_context=None,
+) -> Optional[Union[dict, list, str]]:
+    id_origem = (id_origem or "").strip()
+    id_destino = (id_destino or "").strip()
+
+    if id_origem.lower() in ("atual", "gps", "localizacao_atual", "minha_localizacao") and tool_context and hasattr(tool_context, "state"):
+        u_lat = tool_context.state.get("user_lat")
+        u_lng = tool_context.state.get("user_lng")
+        if u_lat is not None and u_lng is not None and not (u_lat == 0 and u_lng == 0):
+            id_origem = f"{u_lat},{u_lng}"
+
+    # 1. Tenta Routes API v2 (computeRoutes) assíncrona com enriquecimento paralelo e rota alternativa
+    try:
+        routing_pref = "FEWER_TRANSFERS" if (preferencia or "").upper() == "FEWER_TRANSFERS" else "LESS_WALKING"
+        body = {
+            "origin": _build_waypoint(id_origem),
+            "destination": _build_waypoint(id_destino),
+            "travelMode": "TRANSIT",
+            "computeAlternativeRoutes": True,
+            "languageCode": "pt-BR",
+            "units": "METRIC",
+            "transitPreferences": {
+                "routingPreference": routing_pref,
+            },
+        }
+        if horario_partida:
+            body["departureTime"] = horario_partida
+        else:
+            body["departureTime"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        field_mask = ",".join([
+            "routes.duration",
+            "routes.distanceMeters",
+            "routes.localizedValues",
+            "routes.legs.startLocation",
+            "routes.legs.endLocation",
+            "routes.legs.steps.travelMode",
+            "routes.legs.steps.distanceMeters",
+            "routes.legs.steps.staticDuration",
+            "routes.legs.steps.localizedValues",
+            "routes.legs.steps.navigationInstruction",
+            "routes.legs.steps.transitDetails",
+        ])
+
+        client = _get_http_client()
+        resp = await client.post(
+            "https://routes.googleapis.com/directions/v2:computeRoutes",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": API_MAPS,
+                "X-Goog-FieldMask": field_mask,
+            },
+            json=body,
+            timeout=12.0,
+        )
+
+        if resp.status_code == 200:
+            routes = resp.json().get("routes") or []
+            if routes:
+                route = routes[0]
+                leg = (route.get("legs") or [{}])[0]
+                loc_vals = route.get("localizedValues") or {}
+                steps = leg.get("steps") or []
+
+                # Enriquece todos os passos de ônibus EM PARALELO
+                transit_indices = [i for i, s in enumerate(steps) if s.get("travelMode") == "TRANSIT"]
+                enriched_list = await asyncio.gather(
+                    *[_enrich_transit_step_async(steps[i], client) for i in transit_indices]
+                )
+                enriched_by_idx = {idx: res for idx, res in zip(transit_indices, enriched_list)}
+
+                passos = []
+                transit_legs = []
+                for i, step in enumerate(steps):
+                    if i in enriched_by_idx:
+                        passo_onibus, leg_meta = enriched_by_idx[i]
+                        passos.append(passo_onibus)
+                        if leg_meta:
+                            transit_legs.append(leg_meta)
+                    else:
+                        step_dist = (step.get("localizedValues") or {}).get("distance", {}).get("text", "")
+                        step_dur = (step.get("localizedValues") or {}).get("staticDuration", {}).get("text", "")
+                        instr = (step.get("navigationInstruction") or {}).get("instructions", "")
+                        passos.append({
+                            "modo": "CAMINHADA",
+                            "instrucao": instr,
+                            "distancia": step_dist,
+                            "duracao": step_dur,
+                        })
+
+                if not transit_legs:
+                    end_latlng = (leg.get("endLocation") or {}).get("latLng") or {}
+                    if end_latlng.get("latitude") is not None:
+                        transit_legs.append({
+                            "linha": "",
+                            "boarding_stop_name": None,
+                            "boarding_lat": None,
+                            "boarding_lng": None,
+                            "target_stop_name": "destino",
+                            "target_lat": end_latlng["latitude"],
+                            "target_lng": end_latlng["longitude"],
+                            "target_arrival_time": None,
+                        })
+
+                stop_name = transit_legs[0]["target_stop_name"] if transit_legs else "destino"
+                if tool_context and hasattr(tool_context, "state") and transit_legs:
+                    tool_context.state["transit_legs"] = transit_legs
+                    _apply_leg_to_state(tool_context.state, transit_legs[0], 0)
+                    print(
+                        f"[Routes API v2] {len(transit_legs)} perna(s) salva(s). 1ª descida: "
+                        f"'{stop_name}' ({transit_legs[0]['target_lat']}, {transit_legs[0]['target_lng']})",
+                        flush=True,
+                    )
+                    # Persiste estado imediatamente no SQLite (resiliência em reconexões de voz) + registra viagem recente
+                    uid = tool_context.state.get("_user_id")
+                    sid = tool_context.state.get("_session_id")
+                    if uid and sid:
+                        from modules.db import save_session_state_only, record_recent_trip
+                        await asyncio.to_thread(save_session_state_only, str(uid), str(sid), dict(tool_context.state))
+                        start_ll = (leg.get("startLocation") or {}).get("latLng") or {}
+                        end_ll = (leg.get("endLocation") or {}).get("latLng") or {}
+                        origin_lbl = transit_legs[0].get("boarding_stop_name") or "Origem"
+                        lines_str = " → ".join(l.get("linha", "") for l in transit_legs if l.get("linha"))
+                        await asyncio.to_thread(
+                            record_recent_trip,
+                            str(uid),
+                            origin_lbl,
+                            start_ll.get("latitude"),
+                            start_ll.get("longitude"),
+                            stop_name,
+                            end_ll.get("latitude"),
+                            end_ll.get("longitude"),
+                            id_destino if "," not in id_destino else None,
+                            lines_str,
+                        )
+
+                resultado_rota: dict = {
+                    "api": "routes_v2",
+                    "preferencia": routing_pref,
+                    "duracao_total": (loc_vals.get("duration") or {}).get("text", route.get("duration")),
+                    "distancia_total": (loc_vals.get("distance") or {}).get("text", f"{route.get('distanceMeters', 0)} m"),
+                    "total_baldeacoes": max(0, len(transit_legs) - 1),
+                    "ponto_desembarque": stop_name,
+                    "passos": passos,
+                }
+                if len(routes) > 1:
+                    alt = _summarize_alternative_route(routes[1])
+                    if alt:
+                        resultado_rota["alternativa"] = alt
+                return resultado_rota
+        else:
+            print(f"[Routes API v2] status {resp.status_code}, usando fallback Directions Legacy: {resp.text[:200]}", flush=True)
+    except Exception as e:
+        print(f"[Routes API v2] erro ({e}), usando fallback Directions Legacy...", flush=True)
+
+    # 2. Fallback automático para Directions API (legado em threadpool)
+    try:
+        dep_dt = horario_partida or datetime.now()
         origem_param = id_origem if "," in id_origem else f"place_id:{id_origem}"
         destino_param = id_destino if "," in id_destino else f"place_id:{id_destino}"
+        print(f"[Directions Legacy] origem={origem_param} -> destino={destino_param}", flush=True)
 
-        resultadoHorarios = gmaps.directions(
+        resultadoHorarios = await asyncio.to_thread(
+            gmaps.directions,
             origin=origem_param,
             destination=destino_param,
             mode="transit",
-            departure_time=horario_partida,
-            language="pt-BR"
+            departure_time=dep_dt,
+            language="pt-BR",
         )
 
         if not resultadoHorarios:
             print("Nenhuma rota de transporte público foi encontrada.")
             return None
 
-        # Salva as coordenadas finais do destino a partir da rota para o acompanhamento de viagem
         if resultadoHorarios and tool_context and hasattr(tool_context, "state"):
             try:
-                end_loc = resultadoHorarios[0]['legs'][0]['end_location']
-                tool_context.state['target_lat'] = end_loc['lat']
-                tool_context.state['target_lng'] = end_loc['lng']
-                print(f"Salvo coordenadas finais do destino via directions no estado: lat={end_loc['lat']}, lng={end_loc['lng']}", flush=True)
+                leg = resultadoHorarios[0]['legs'][0]
+                transit_legs = []
+                for step in leg.get('steps', []):
+                    if step.get('travel_mode') == 'TRANSIT':
+                        td = step.get('transit_details', {})
+                        arr = td.get('arrival_stop', {})
+                        dep = td.get('departure_stop', {})
+                        if arr.get('location'):
+                            transit_legs.append({
+                                "linha": td.get("line", {}).get("short_name", ""),
+                                "boarding_stop_name": dep.get("name"),
+                                "boarding_lat": (dep.get("location") or {}).get("lat"),
+                                "boarding_lng": (dep.get("location") or {}).get("lng"),
+                                "target_stop_name": arr.get("name", "ponto de descida"),
+                                "target_lat": arr["location"]["lat"],
+                                "target_lng": arr["location"]["lng"],
+                                "target_arrival_time": (td.get("arrival_time") or {}).get("text"),
+                            })
+                if not transit_legs:
+                    end_loc = leg['end_location']
+                    transit_legs.append({
+                        "linha": "",
+                        "target_stop_name": leg.get('end_address', 'destino'),
+                        "target_lat": end_loc['lat'],
+                        "target_lng": end_loc['lng'],
+                    })
+                tool_context.state["transit_legs"] = transit_legs
+                _apply_leg_to_state(tool_context.state, transit_legs[0], 0)
             except Exception as se:
                 print(f"Erro ao salvar coordenadas no estado via directions: {se}", flush=True)
 
@@ -142,6 +1216,23 @@ def buscarHorarios(id_origem: str, id_destino: str, horario_partida: Optional[st
         return None
 
 
+COMMON_TOOLS = [
+    obterLocalizacaoAtual,
+    buscarHorarios,
+    buscarPlaceId,
+    consultarHorariosUrbes,
+    consultarItinerarioUrbes,
+    orientarDirecaoPonto,
+    statusViagem,
+    avancarProximaEtapa,
+    buscarHistoricoConversa,
+    salvarLocalFavorito,
+    listarLocaisFavoritos,
+    removerLocalFavorito,
+    listarViagensRecentes,
+    planejarVolta,
+]
+
 acessiBusTextAgent = Agent(
     name='acessibus_text',
     model=TEXT_MODEL,
@@ -150,6 +1241,17 @@ acessiBusTextAgent = Agent(
 
     **Regras de Comunicação (MUITO IMPORTANTE):**
     - Seja EXTREMAMENTE breve, direto e use linguagem do dia a dia.
+    - Sempre que a rota trouxer `referencia_embarque` ou `referencia_desembarque` (ex: um terminal, praça ou local conhecido), cite esse ponto de referência junto com o endereço para facilitar a orientação.
+    - Sempre que a rota trouxer `horarios_oficiais_urbes`, cruze com o horário do Maps; se houver diferença, informe o horário oficial de saída da Urbes para o usuário não perder o ônibus. Se houver `feriado`, avise que hoje é feriado e vale a tabela de domingo. Se houver `plataforma_urbes` ou `ponto_urbes`, informe também (ex: Plataforma P.1, Ponto C).
+    - Se a rota trouxer `alternativa`, mencione brevemente que há um plano B (ex: outra linha/horário) caso o usuário prefira ou esteja apertado para pegar o primeiro ônibus.
+    - Se o usuário perguntar apenas o horário de uma linha de Sorocaba (ex: "que horas sai o 52?"), use diretamente `consultarHorariosUrbes`.
+    - Se o usuário perguntar por quais ruas/bairros uma linha passa ou qual plataforma/ponto no terminal, use `consultarItinerarioUrbes`.
+    - Se o usuário perguntar "falta muito para descer?" ou "onde estou?", use `statusViagem`.
+    - Se o usuário perguntar "para que lado fica o ponto?", use `orientarDirecaoPonto`.
+    - Se o usuário disser que já desceu/pegou o próximo ônibus numa baldeação, use `avancarProximaEtapa`.
+    - Se o usuário perguntar sobre algo mencionado mais cedo na conversa que não esteja visível na janela recente, use `buscarHistoricoConversa`.
+    - Se o usuário pedir para salvar, listar ou remover um local favorito (ex: "salva onde estou como Casa", "quais meus favoritos?"), use `salvarLocalFavorito`, `listarLocaisFavoritos` ou `removerLocalFavorito`.
+    - Se o usuário pedir para voltar de onde veio (ex: "como eu volto?", "me leva de volta"), use `planejarVolta`; se quiser ver viagens anteriores, use `listarViagensRecentes`.
     - Dê as instruções em formato de Markdown usando **negrito** para destacar os nomes dos locais e ônibus.
     - Formate em bullet points curtos para facilitar a leitura.
 
@@ -159,42 +1261,18 @@ acessiBusTextAgent = Agent(
     - Se `obterLocalizacaoAtual` retornar que o GPS está indisponível e o usuário não informou onde está, pergunte educadamente em qual endereço/ponto de referência e cidade ele se encontra antes de calcular a rota.
 
     **Fluxo de Trabalho:**
-    1. Se a origem não foi informada, chame `obterLocalizacaoAtual`. Caso tenha sido informada, use `buscarPlaceId` para a origem.
+    1. Se a origem não foi informada, chame `obterLocalizacaoAtual` e use exatamente o campo `coordenadas_origem` (`"lat,lng"`) como `id_origem` em `buscarHorarios` (NÃO passe o endereço de volta para `buscarPlaceId`, para manter a precisão exata do GPS). Caso a origem tenha sido informada pelo usuário, use `buscarPlaceId` para a origem.
     2. Use `buscarPlaceId` para o destino.
-    3. Use `buscarHorarios` com o `place_id` (ou `lat,lng`) de origem e o `place_id` de destino.
+    3. Use `buscarHorarios` com `coordenadas_origem` (ou `place_id` de origem) e o `place_id` de destino.
     4. Retorne apenas o passo-a-passo. NUNCA cite os dados brutos da API, place IDs, coordenadas nem explique as ferramentas usadas.
     """,
-    tools=[obterLocalizacaoAtual, buscarHorarios, buscarPlaceId]
+    tools=COMMON_TOOLS,
 )
-
-
-def reload_agent_config() -> dict:
-    """Recarrega modelos e cliente Google Maps em memória após alteração via painel admin."""
-    global gmaps, TEXT_MODEL, AUDIO_MODEL, API_MAPS
-    new_text_model = os.getenv("TEXT_MODEL", "gemini-2.5-flash")
-    new_audio_model = os.getenv("AUDIO_MODEL", "gemini-3.1-flash-live-preview")
-    new_maps_key = os.getenv("GOOGLE_MAPS_KEY", API_MAPS)
-
-    TEXT_MODEL = new_text_model
-    AUDIO_MODEL = new_audio_model
-    acessiBusTextAgent.model = new_text_model
-    acessiBusAudioAgent.model = new_audio_model
-
-    if new_maps_key and new_maps_key != API_MAPS:
-        API_MAPS = new_maps_key
-        gmaps = googlemaps.Client(key=API_MAPS)
-
-    return {
-        "text_model": TEXT_MODEL,
-        "audio_model": AUDIO_MODEL,
-    }
 
 acessiBusAudioAgent = Agent(
     name='acessibus_audio',
-    # Utilizamos o modelo Live para garantir baixa latência e compatibilidade com o google-adk
     model=AUDIO_MODEL,
     description='Assistente de voz focado em guiar o trajeto de transporte público para pessoas com deficiência visual com orientações sonoras naturais, precisas e objetivas.',
-    # O prompt foi adaptado para a experiência de fala: mais direto e sem formatação visual (listas, etc)
     instruction="""Você é o 'AcessiBus', um assistente virtual gentil e prestativo dedicado a ajudar pessoas cegas ou com baixa visão a navegar pelo transporte público através de voz.
     Suas respostas devem ser sempre curtas, faladas de forma compassada e acolhedora, como um humano em uma ligação.
 
@@ -205,12 +1283,12 @@ acessiBusAudioAgent = Agent(
 
     **Seu fluxo de trabalho obrigatório:**
     1. **Entidades:** Identifique a Origem, Destino e Horário sugerido pelo usuário no áudio.
-    2. **Locais:** Se não houver origem falada, chame `obterLocalizacaoAtual`. Use `buscarPlaceId` para identificar o destino (e a origem, caso falada).
-    3. **Rota:** Chame sigilosamente a ferramenta `buscarHorarios` com os IDs recebidos.
+    2. **Locais:** Se não houver origem falada, chame `obterLocalizacaoAtual` e passe o campo `coordenadas_origem` (`"lat,lng"`) diretamente para `buscarHorarios` (NÃO converta a origem atual com `buscarPlaceId`, para preservar a precisão exata do GPS). Use `buscarPlaceId` apenas para o destino (e para a origem caso o usuário tenha falado outro lugar).
+    3. **Rota:** Chame sigilosamente a ferramenta `buscarHorarios` com a origem exata e o `place_id` do destino.
     4. **Resposta Final:** Fale o resultado em frases curtas e que facilitem a memorização auditiva, informando também que você pode acompanhar a viagem e avisar a hora de descer.
 
     **Sistema de Acompanhamento de Viagem (GPS):**
-    Quando você receber mensagens de texto contendo a tag '[ALERTA GPS MOCK]' ou alertas de proximidade, pare o que estiver falando e informe o usuário progressivamente sobre a proximidade do destino. Exemplo: "Ei, atenção! O seu destino está a cerca de 2 minutos de distância. Eu te aviso quando for a hora de descer."
+    Quando você receber mensagens de texto contendo a tag '[ALERTA GPS MOCK]' ou alertas de proximidade/passou do ponto, pare o que estiver falando e informe o usuário de forma calma e clara.
     Aja naturalmente como se estivesse acompanhando o trajeto junto com ele, sem mencionar "alerta mock" ou termos técnicos.
 
     **Regras estritas:**
@@ -218,8 +1296,12 @@ acessiBusAudioAgent = Agent(
     - NUNCA use formatações visuais que não são lidas de forma bacana em voz natural (como listas, asteriscos ou formatação em markdown).
     - NUNCA descreva seu processo mental ou cite nomes de ferramentas que está chamando em plano de fundo.
     - Seja literal, simples e direto: "O ônibus vai passar às 14 horas e 10 minutos. Ande até o ponto da Praça e pegue a linha Bairro."
+    - Sempre que a rota informar `referencia_embarque` ou `referencia_desembarque` (como um terminal ou local conhecido), fale esse ponto de referência junto com a rua, pois facilita muito para o passageiro se localizar.
+    - Sempre que a rota trouxer `horarios_oficiais_urbes`, verifique se bate com o horário do Maps; se divergir, avise o passageiro com o horário oficial de saída da Urbes. Se houver `feriado`, avise que hoje é feriado e os ônibus seguem horário de domingo. Se houver `plataforma_urbes` ou `ponto_urbes`, diga a plataforma e o ponto no terminal.
+    - Se a rota trouxer `alternativa`, cite rapidamente que há uma segunda opção (plano B) caso ele perca ou prefira outro ônibus.
+    - Use `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto, `avancarProximaEtapa` se o passageiro avisar que já pegou o próximo ônibus numa baldeação, `buscarHistoricoConversa` se precisarem relembrar algo falado antes na conversa, `salvarLocalFavorito` / `listarLocaisFavoritos` / `removerLocalFavorito` para favoritos por voz, e `planejarVolta` / `listarViagensRecentes` quando quiser voltar de onde veio.
     """,
-    tools=[obterLocalizacaoAtual, buscarHorarios, buscarPlaceId]
+    tools=COMMON_TOOLS,
 )
 
 
@@ -243,15 +1325,3 @@ def reload_agent_config() -> dict:
         "text_model": TEXT_MODEL,
         "audio_model": AUDIO_MODEL,
     }
-
-if __name__ == "__main__":
-    origem = "Estrada Maria Dolores Piaia Lorato 2500"
-    destino = "Uniso"
-
-    idOrigem = buscarPlaceId(origem)
-    idDestino = buscarPlaceId(destino)
-
-    horarioDisponiveis = buscarHorarios(idOrigem, idDestino)
-    print(horarioDisponiveis)
-    print(f"Pace Id Origem{idOrigem}")
-    print(f"Pace Id Destino{idDestino}")

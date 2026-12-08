@@ -1,19 +1,48 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, Request, Response, HTTPException
 from fastapi.responses import FileResponse, RedirectResponse
+from starlette.background import BackgroundTask
+import tempfile
 import uvicorn
 import asyncio
+from datetime import datetime
 from modules import process_text_message, process_audio_stream, inject_mock_gps
 from modules.admin import (
     require_admin,
     record_audit,
     list_audit,
+    record_app_log,
+    list_app_logs,
+    install_log_capture,
     get_managed_env_view,
     save_runtime_env,
     is_maintenance_mode,
+    is_registration_enabled,
+    is_auth_required,
+    require_user_token,
+    create_login_session,
+    remove_login_session,
+    get_login_session_token,
+    LOGIN_COOKIE,
+    maybe_require_user_token,
+    change_user_password,
     get_alert_distances,
     list_users,
     add_user,
+    register_public_user,
+    verify_user_credentials,
     delete_user,
+)
+from modules.db import (
+    count_persisted_sessions_db,
+    create_auth_token,
+    create_backup_file,
+    get_telemetry_summary,
+    init_db,
+    prune_old_sessions_db,
+    record_transit_observation,
+    save_session_state_only,
+    verify_auth_token,
 )
 from models import ChatRequest
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -22,73 +51,41 @@ from slowapi.errors import RateLimitExceeded
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional, Union
-import hashlib
-import secrets
-import json
 import os
 import math
-import logging
 import time
 
 START_TIME = time.time()
+install_log_capture()
+init_db()
+_pruned = prune_old_sessions_db(days=30)
+record_app_log("INFO", "startup", f"Backend AcessiBus iniciado (SQLite WAL ativo; {_pruned} sessões antigas limpas).")
 
-# ============================================================================
-# Monkey Patch da biblioteca google-adk
-# ============================================================================
-# Isso garante que a injeção de Mock GPS (textos curtos) funcione sem precisarmos
-# alterar a biblioteca instalada no site-packages.
-try:
-    print("Tentando aplicar monkey patch em GeminiLlmConnection...", flush=True)
-    from google.adk.models.gemini_llm_connection import GeminiLlmConnection
-    from google.genai import types
-    
-    _original_send_content = GeminiLlmConnection.send_content
 
-    async def _patched_send_content(self, content: types.Content):
-        assert content.parts
-        if not content.parts[0].function_response:
-            # Desvio estratégico para Mock GPS e textos curtos em Live stream
-            if len(content.parts) == 1 and content.parts[0].text:
-                print("MonkeyPatch: Enviando texto curto via send_realtime_input", flush=True)
-                await self._gemini_session.send_realtime_input(text=content.parts[0].text)
-                return
-        
-        # Fluxo normal para outras situações
-        await _original_send_content(self, content)
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    yield
+    try:
+        from acessibus.agent import aclose_http_client
+        await aclose_http_client()
+    except Exception:
+        pass
 
-    GeminiLlmConnection.send_content = _patched_send_content
-    print("Monkey patch aplicado com sucesso em GeminiLlmConnection.send_content", flush=True)
-
-    _original_send_realtime = GeminiLlmConnection.send_realtime
-
-    async def _patched_send_realtime(self, input):
-        if isinstance(input, types.Blob):
-            mime = getattr(input, "mime_type", "") or ""
-            if mime.startswith("audio/"):
-                print("MonkeyPatch: Enviando audio via parameter 'audio'", flush=True)
-                await self._gemini_session.send_realtime_input(audio=input)
-                return
-            elif mime.startswith("video/"):
-                print("MonkeyPatch: Enviando video via parameter 'video'", flush=True)
-                await self._gemini_session.send_realtime_input(video=input)
-                return
-        await _original_send_realtime(self, input)
-
-    GeminiLlmConnection.send_realtime = _patched_send_realtime
-    print("Monkey patch aplicado com sucesso em GeminiLlmConnection.send_realtime", flush=True)
-except Exception as e:
-    print(f"ERRO CRÍTICO AO APLICAR MONKEY PATCH: {e}", flush=True)
-    raise e
-# ============================================================================
 
 # Define que o limitador de requisições rastreará o IP dos usuários
 limiter = Limiter(key_func=get_remote_address)
-app = FastAPI()
+app = FastAPI(lifespan=_lifespan)
+
+_raw_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    "https://acessibus.org,http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000",
+).strip()
+_allowed_origins = ["*"] if _raw_origins == "*" else [o.strip() for o in _raw_origins.split(",") if o.strip()]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_allowed_origins,
+    allow_credentials=_allowed_origins != ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -140,21 +137,24 @@ async def admin_js():
 async def admin_overview(request: Request):
     require_admin(request)
     from modules.runner import active_audio_sessions, active_sessions
-    sessions_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sessions")
-    persisted = 0
-    if os.path.isdir(sessions_dir):
-        persisted = sum(1 for f in os.listdir(sessions_dir) if f.endswith(".json") and f != "runtime_env.json")
+    from modules.maps_cache import get_cache_stats
 
+    telemetry = get_telemetry_summary()
     return {
         "ok": True,
         "uptime_sec": int(time.time() - START_TIME),
         "maintenance": is_maintenance_mode(),
+        "allow_registration": is_registration_enabled(),
+        "require_auth": is_auth_required(),
         "active_audio_sessions": len(active_audio_sessions),
         "active_sessions": len(active_sessions),
-        "persisted_sessions": persisted,
+        "persisted_sessions": count_persisted_sessions_db(),
         "users_count": len(list_users()),
+        "telemetry_samples": telemetry["total_samples"],
+        "telemetry_lines": telemetry["distinct_lines"],
         "text_model": os.getenv("TEXT_MODEL", "gemini-2.5-flash"),
         "audio_model": os.getenv("AUDIO_MODEL", "gemini-3.1-flash-live-preview"),
+        "maps_cache": get_cache_stats(),
     }
 
 
@@ -213,7 +213,7 @@ async def admin_inject_session(request: Request, session_id: str, payload: Admin
 @app.get("/admin/users")
 async def admin_get_users(request: Request):
     require_admin(request)
-    return {"users": list_users()}
+    return {"users": list_users(), "allow_registration": is_registration_enabled()}
 
 
 class CreateUserRequest(BaseModel):
@@ -252,6 +252,55 @@ async def admin_maintenance(request: Request, payload: MaintenanceRequest):
     return {"ok": True, "maintenance": is_maintenance_mode()}
 
 
+@app.post("/admin/registration")
+async def admin_registration(request: Request, payload: MaintenanceRequest):
+    ip = require_admin(request)
+    save_runtime_env({"ALLOW_REGISTRATION": "true" if payload.enabled else "false"})
+    record_audit("allow-registration", "on" if payload.enabled else "off", ip)
+    return {"ok": True, "allow_registration": is_registration_enabled()}
+
+
+@app.post("/admin/require-auth")
+async def admin_require_auth(request: Request, payload: MaintenanceRequest):
+    ip = require_admin(request)
+    save_runtime_env({"REQUIRE_AUTH": "true" if payload.enabled else "false"})
+    record_audit("require-auth", "on" if payload.enabled else "off", ip)
+    return {"ok": True, "require_auth": is_auth_required()}
+
+
+@app.get("/admin/backup")
+async def admin_backup(request: Request):
+    ip = require_admin(request)
+    fd, tmp_path = tempfile.mkstemp(prefix="acessibus-backup-", suffix=".db")
+    os.close(fd)
+    create_backup_file(tmp_path)
+    filename = f"acessibus-backup-{datetime.now().strftime('%Y%m%d-%H%M')}.db"
+    record_audit("backup-db", filename, ip)
+    return FileResponse(
+        tmp_path,
+        media_type="application/octet-stream",
+        filename=filename,
+        background=BackgroundTask(lambda p=tmp_path: os.path.exists(p) and os.remove(p)),
+    )
+
+
+@app.post("/admin/cache/clear")
+async def admin_clear_cache(request: Request):
+    ip = require_admin(request)
+    from modules.urbes import clear_urbes_cache
+    from modules.maps_cache import clear_maps_cache
+    clear_urbes_cache()
+    clear_maps_cache()
+    record_audit("clear-cache", "Urbes + Maps caches limpos", ip)
+    return {"ok": True}
+
+
+@app.get("/admin/telemetry")
+async def admin_telemetry(request: Request):
+    require_admin(request)
+    return get_telemetry_summary()
+
+
 @app.post("/admin/restart")
 async def admin_restart(request: Request):
     ip = require_admin(request)
@@ -267,15 +316,72 @@ async def admin_audit(request: Request):
     return {"events": list_audit()}
 
 
+@app.get("/admin/logs")
+async def admin_logs(request: Request, level: str = "ALL", limit: int = 100):
+    require_admin(request)
+    return {"logs": list_app_logs(level=level, limit=limit)}
+
+
+# ============================================================================
+# API de Locais Favoritos (SQLite em sessions/acessibus.db)
+# ============================================================================
+class FavoriteRequest(BaseModel):
+    alias: str
+    address: str
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    place_id: Optional[str] = None
+
+
+@app.get("/favorites/{userID}")
+async def get_favorites(request: Request, userID: str):
+    maybe_require_user_token(request, expected_user_id=userID)
+    from modules.favorites import list_favorites
+    return {"favorites": list_favorites(userID)}
+
+
+@app.post("/favorites/{userID}")
+async def upsert_favorite(request: Request, userID: str, payload: FavoriteRequest):
+    maybe_require_user_token(request, expected_user_id=userID)
+    from modules.favorites import save_favorite
+    try:
+        saved = save_favorite(
+            user_id=userID,
+            alias=payload.alias,
+            address=payload.address,
+            lat=payload.lat,
+            lng=payload.lng,
+            place_id=payload.place_id,
+        )
+        return {"ok": True, "favorite": saved}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/favorites/{userID}/{alias}")
+async def remove_favorite(request: Request, userID: str, alias: str):
+    maybe_require_user_token(request, expected_user_id=userID)
+    from modules.favorites import delete_favorite
+    removed = delete_favorite(userID, alias)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Favorito não encontrado.")
+    return {"ok": True}
+
+
 @app.post("/chat")
 # Aplica limite de requisições por IP (ex: 5 requisições por minuto) para evitar abusos
 @limiter.limit("5/minute") 
 async def chat(request: Request, payload: ChatRequest):
+    maybe_require_user_token(request, expected_user_id=payload.userID)
     if is_maintenance_mode():
         raise HTTPException(status_code=503, detail="AcessiBus em manutenção no momento. Tente novamente em instantes.")
     # Redireciona o payload para o processador responsável apenas pelas respostas textuais
-    resposta = await process_text_message(payload)
-    return {"response": resposta}
+    try:
+        resposta = await process_text_message(payload)
+        return {"response": resposta}
+    except Exception as e:
+        record_app_log("ERROR", "chat", f"Erro no /chat ({payload.sessionID}): {e}")
+        raise
 
 class MockGpsRequest(BaseModel):
     sessionID: str
@@ -293,65 +399,110 @@ class LoginRequest(BaseModel):
     username: str
     password: str
 
-LOGIN_COOKIE = "acessibus_session"
-LOGIN_TTL = 12 * 60 * 60
-login_sessions: dict[str, tuple[float, dict[str, str]]] = {}
+
+class RegisterRequest(BaseModel):
+    username: str
+    name: str
+    password: str
+
+
+@app.get("/auth/config")
+async def auth_config():
+    return {
+        "allow_registration": is_registration_enabled(),
+        "require_auth": is_auth_required(),
+    }
+
+
+@app.get("/auth/me")
+async def auth_me(request: Request):
+    claims = require_user_token(request)
+    return {
+        "authenticated": True,
+        "user": {
+            "username": claims.get("sub"),
+            "name": claims.get("name"),
+        },
+        "exp": claims.get("exp"),
+    }
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+@app.post("/auth/change-password")
+@limiter.limit("5/minute")
+async def auth_change_password(request: Request, payload: ChangePasswordRequest):
+    claims = require_user_token(request)
+    username = str(claims.get("sub") or "")
+    change_user_password(username, payload.current_password, payload.new_password)
+    ip = request.client.host if request.client else "unknown"
+    record_audit("change-password", username, ip)
+    return {"ok": True, "detail": "Senha alterada com sucesso."}
+
+
+@app.post("/register")
+@limiter.limit("5/minute")
+async def register(request: Request, payload: RegisterRequest):
+    if not is_registration_enabled():
+        raise HTTPException(
+            status_code=403,
+            detail="O cadastro de novas contas está desabilitado no momento pelo administrador.",
+        )
+
+    user = register_public_user(payload.username, payload.name, payload.password)
+    ip = request.client.host if request.client else "unknown"
+    record_audit("public-register", user["username"], ip)
+    record_app_log("INFO", "auth", f"Nova conta cadastrada: {user['username']}")
+
+    token = create_auth_token(user["username"], user["name"])
+    return {
+        "status": "success",
+        "token": token,
+        "user": {
+            "name": user["name"],
+            "username": user["username"],
+        },
+    }
 
 
 @app.post("/login")
-async def login(payload: LoginRequest, request: Request, response: Response):
-    # Simula autenticação segura
-    users_path = os.path.join(os.path.dirname(__file__), "users.json")
-    
-    if not os.path.exists(users_path):
-        raise HTTPException(status_code=500, detail="Base de usuários não encontrada.")
-    
-    with open(users_path, "r") as f:
-        data = json.load(f)
-        users = data.get("users", [])
-    
-    # Gera hash da senha enviada
-    password_hash = hashlib.sha256(payload.password.encode()).hexdigest()
-    
-    user = next((u for u in users if u["username"] == payload.username and u["password_hash"] == password_hash), None)
-    
+@limiter.limit("10/minute")
+async def login(request: Request, payload: LoginRequest, response: Response):
+    user = verify_user_credentials(payload.username, payload.password)
     if user:
-        now = time.monotonic()
-        for token, (expires, _) in list(login_sessions.items()):
-            if expires <= now:
-                del login_sessions[token]
-        login_sessions.pop(request.cookies.get(LOGIN_COOKIE, ""), None)
-
-        account = {"name": user["name"], "username": user["username"]}
-        token = secrets.token_urlsafe(32)
-        login_sessions[token] = (now + LOGIN_TTL, account)
+        token = create_auth_token(user["username"], user["name"])
+        session_id = create_login_session(request.cookies.get(LOGIN_COOKIE, ""), token)
         response.set_cookie(
-            LOGIN_COOKIE, token, httponly=True, samesite="lax",
+            LOGIN_COOKIE, session_id, httponly=True, samesite="lax",
             secure=request.url.scheme == "https",
         )
         response.headers["Cache-Control"] = "no-store"
         return {
             "status": "success",
-            "user": account,
+            "token": token,
+            "user": {
+                "name": user["name"],
+                "username": user["username"],
+            },
         }
-    else:
-        raise HTTPException(status_code=401, detail="Credenciais inválidas.")
+    raise HTTPException(status_code=401, detail="Credenciais inválidas.")
 
 
 @app.get("/session")
 async def get_login_session(request: Request, response: Response):
-    token = request.cookies.get(LOGIN_COOKIE, "")
-    session = login_sessions.get(token)
-    if session is None or session[0] <= time.monotonic():
-        login_sessions.pop(token, None)
+    claims = verify_auth_token(get_login_session_token(request.cookies.get(LOGIN_COOKIE, "")))
+    if not claims:
         raise HTTPException(status_code=401, detail="Sessão expirada.")
     response.headers["Cache-Control"] = "no-store"
-    return {"user": session[1]}
+    return {"user": {"username": claims["sub"], "name": claims["name"]}}
 
 
 @app.post("/logout", status_code=204)
 async def logout(request: Request, response: Response):
-    login_sessions.pop(request.cookies.get(LOGIN_COOKIE, ""), None)
+    remove_login_session(request.cookies.get(LOGIN_COOKIE, ""))
     response.delete_cookie(LOGIN_COOKIE)
 
 
@@ -365,36 +516,46 @@ def haversine(lat1, lon1, lat2, lon2):
 
 class PositionRequest(BaseModel):
     sessionID: str
+    userID: str = "admin"
     lat: float
     lng: float
     heading: Optional[float] = None
-    targetLat: float
-    targetLng: float
+    gpsHeading: Optional[float] = None
+    accuracy: Optional[float] = None
+    targetLat: Optional[float] = None
+    targetLng: Optional[float] = None
 
 @app.post("/update-position")
-async def update_position(payload: PositionRequest):
+async def update_position(request: Request, payload: PositionRequest):
+    maybe_require_user_token(request, expected_user_id=payload.userID)
     if payload.lat == 0 and payload.lng == 0:
         return {"status": "ignored", "detail": "Coordenadas GPS ainda não disponíveis."}
 
-    # Tenta obter as coordenadas finais reais do destino da sessão ativa
     target_lat = payload.targetLat
     target_lng = payload.targetLng
-    
+    target_stop_name = "ponto de descida"
+    active_state = None
     loaded_from_memory = False
-    
-    # 1. Tenta buscar em memória na sessão de áudio ativa (tempo real durante a chamada)
+
+    # 1. Busca destino e estado na sessão de áudio ativa em memória
     try:
-        from modules.runner import active_sessions
+        from modules.runner import active_sessions, record_user_telemetry
         active_session = active_sessions.get(payload.sessionID)
         if active_session and active_session.state is not None:
-            state = active_session.state
-            state["user_lat"] = payload.lat
-            state["user_lng"] = payload.lng
-            if "target_lat" in state and "target_lng" in state:
-                target_lat = state["target_lat"]
-                target_lng = state["target_lng"]
+            active_state = active_session.state
+            record_user_telemetry(
+                active_state,
+                payload.lat,
+                payload.lng,
+                heading=payload.heading,
+                gps_heading=payload.gpsHeading,
+                accuracy=payload.accuracy,
+            )
+            if "target_lat" in active_state and "target_lng" in active_state:
+                target_lat = active_state["target_lat"]
+                target_lng = active_state["target_lng"]
+                target_stop_name = active_state.get("target_stop_name", target_stop_name)
                 loaded_from_memory = True
-                print(f"UpdatePosition: Usando coordenadas do destino em memória ativa (Live): ({target_lat}, {target_lng})", flush=True)
     except Exception as e:
         print(f"Erro ao buscar destino em memória ativa: {e}", flush=True)
 
@@ -402,31 +563,204 @@ async def update_position(payload: PositionRequest):
     if not loaded_from_memory:
         try:
             from modules.persistence import load_session_history
-            saved_data = load_session_history("admin", payload.sessionID)
+            saved_data = load_session_history(payload.userID, payload.sessionID)
             if isinstance(saved_data, dict) and "state" in saved_data:
                 state = saved_data["state"]
                 if "target_lat" in state and "target_lng" in state:
                     target_lat = state["target_lat"]
                     target_lng = state["target_lng"]
-                    print(f"UpdatePosition: Usando coordenadas do destino em disco: ({target_lat}, {target_lng})", flush=True)
+                    target_stop_name = state.get("target_stop_name", target_stop_name)
         except Exception as e:
             print(f"Erro ao buscar destino persistido em disco: {e}", flush=True)
+
+    # Sem destino definido na sessão nem no DevTools -> apenas atualiza posição do usuário
+    if target_lat is None or target_lng is None or (target_lat == 0 and target_lng == 0):
+        return {"status": "no_target", "detail": "Posição atualizada; aguardando destino de rota."}
 
     distancia = haversine(payload.lat, payload.lng, target_lat, target_lng)
     proximity_meters, arrival_meters = get_alert_distances()
 
-    # Se estiver abaixo da distância configurada, avisa o agente
-    if distancia < proximity_meters:
-        msg = f"Estamos chegando perto! Você está a aproximadamente {int(distancia)} metros do destino."
-        # Se estiver MUITO perto, muda a mensagem
-        if distancia < arrival_meters:
-            msg = "Atenção! Você está chegando exatamente agora no ponto de descida."
-            
+    # Raio dinâmico pela velocidade do ônibus (~35s de antecedência no estágio 1 e ~10s no estágio 2)
+    speed_ms = 0.0
+    if active_state is not None:
+        raw_speed = active_state.get("speed_ms")
+        speed_ts = float(active_state.get("speed_ts") or 0)
+        if raw_speed is not None and (time.time() - speed_ts) <= 30.0:
+            speed_ms = max(0.0, float(raw_speed))
+
+    effective_proximity = min(900.0, max(proximity_meters, speed_ms * 35.0))
+    effective_arrival = min(220.0, max(arrival_meters, speed_ms * 10.0))
+    speed_kmh = round(speed_ms * 3.6, 1)
+
+    # Fase 1: Caminhada até o ponto de embarque (alerta de chegada ao ponto + detecção de embarque)
+    if active_state is not None and active_state.get("trip_phase") == "boarding":
+        b_lat = active_state.get("boarding_lat")
+        b_lng = active_state.get("boarding_lng")
+        if b_lat is not None and b_lng is not None:
+            dist_boarding = haversine(payload.lat, payload.lng, float(b_lat), float(b_lng))
+            b_name = active_state.get("boarding_stop_name") or "ponto de embarque"
+            b_line = active_state.get("current_line") or ""
+            b_alerted = bool(active_state.get("boarding_arrived_alerted"))
+
+            if dist_boarding <= 35.0 and not b_alerted:
+                linha_txt = f" da linha {b_line}" if b_line else ""
+                b_msg = (
+                    f"Você chegou no ponto de embarque{linha_txt} ({b_name}), "
+                    f"a cerca de {int(dist_boarding)} metros. Aguarde o ônibus aqui."
+                )
+                from modules import inject_mock_gps
+                enviado = await inject_mock_gps(payload.sessionID, b_msg)
+                if enviado:
+                    active_state["boarding_arrived_alerted"] = True
+                    save_session_state_only(payload.userID, payload.sessionID, active_state)
+                    record_app_log("INFO", "gps-boarding", f"{payload.sessionID}: chegou no embarque ({b_name}, {int(dist_boarding)}m)")
+                    return {
+                        "status": "boarding_arrived",
+                        "phase": "boarding",
+                        "distance_boarding": dist_boarding,
+                        "boarding_stop_name": b_name,
+                    }
+
+            # Detecta embarque no ônibus: já chegou ao ponto e se afastou > 80m, OU está em velocidade de ônibus (>= 16 km/h) afastando-se do embarque
+            if (b_alerted and dist_boarding > 80.0) or (speed_ms >= 4.5 and dist_boarding > 60.0):
+                active_state["trip_phase"] = "in_transit"
+                active_state["boarded_at_ts"] = time.time()
+                save_session_state_only(payload.userID, payload.sessionID, active_state)
+                record_app_log("INFO", "gps-boarding", f"{payload.sessionID}: embarque detectado (vel={speed_kmh} km/h, dist_emb={int(dist_boarding)}m)")
+
+    # Atualiza menor distância já observada para detectar "passou do ponto"
+    prev_min = active_state.get("min_distance_seen") if active_state is not None else None
+    min_dist = distancia if prev_min is None else min(float(prev_min), distancia)
+    if active_state is not None:
+        active_state["min_distance_seen"] = min_dist
+
+    transit_legs = (active_state.get("transit_legs") or []) if active_state is not None else []
+    leg_index = int(active_state.get("current_leg_index", 0)) if active_state is not None else 0
+    has_next_leg = bool(transit_legs and (leg_index + 1) < len(transit_legs))
+
+    # Controle de estágios para avisar apenas 1 vez em cada faixa (sem spam a cada 5s)
+    # 0 = longe | 1 = aviso de aproximação enviado | 2 = aviso de descida imediata enviado
+    current_stage = int(active_state.get("alert_stage", 0)) if active_state is not None else 0
+
+    # Se já concluiu a perna atual de baldeação e se afastou > 120m do ponto, avança automaticamente para o próximo ônibus
+    if active_state is not None and current_stage == 2 and has_next_leg and distancia > 120:
+        from acessibus.agent import _apply_leg_to_state
+        next_leg = transit_legs[leg_index + 1]
+        _apply_leg_to_state(active_state, next_leg, leg_index + 1)
+        log_msg = (
+            f"Baldeação avançada automaticamente para etapa {leg_index + 2}/{len(transit_legs)}: "
+            f"linha {next_leg.get('linha', '')} -> {next_leg.get('target_stop_name')}"
+        )
+        print(log_msg, flush=True)
+        record_app_log("INFO", "gps-transfer", f"{payload.sessionID}: {log_msg}")
+        return {
+            "status": "next_leg_started",
+            "leg_index": leg_index + 1,
+            "total_legs": len(transit_legs),
+            "target_stop_name": next_leg.get("target_stop_name"),
+            "target_lat": next_leg.get("target_lat"),
+            "target_lng": next_leg.get("target_lng"),
+        }
+
+    msg = None
+    next_stage = current_stage
+    event_kind = "ok"
+
+    # Detecção de "passou do ponto": já entrou na zona de aproximação e agora está se afastando > 120m do mínimo
+    overshoot_alerted = bool(active_state.get("overshoot_alerted")) if active_state is not None else False
+    if (
+        current_stage >= 1
+        and not overshoot_alerted
+        and not (current_stage == 2 and has_next_leg)
+        and distancia > (min_dist + 120)
+        and distancia > (effective_arrival + 120)
+    ):
+        msg = (
+            f"Atenção! Parece que o ônibus passou do seu ponto de descida ({target_stop_name}), "
+            f"pois você já está se afastando cerca de {int(distancia)} metros. "
+            "Quer que eu veja o próximo ponto para descer e recalcular o trajeto?"
+        )
+        event_kind = "overshoot_alert"
+    elif distancia < effective_arrival and current_stage < 2:
+        if has_next_leg:
+            next_line = transit_legs[leg_index + 1].get("linha") or "próximo ônibus"
+            msg = (
+                f"Atenção! Você está chegando agora no ponto de baldeação ({target_stop_name}), "
+                f"a cerca de {int(distancia)} metros. Puxe o sinal para descer e pegar a linha {next_line}."
+            )
+        else:
+            msg = f"Atenção! Você está chegando agora no ponto de descida ({target_stop_name}), a cerca de {int(distancia)} metros. Já pode puxar o sinal para descer."
+        next_stage = 2
+        event_kind = "alert_sent"
+    elif distancia < effective_proximity and current_stage < 1:
+        tipo_ponto = "ponto de baldeação" if has_next_leg else "ponto de descida"
+        msg = f"Prepare-se! Você está se aproximando do {tipo_ponto} ({target_stop_name}), a aproximadamente {int(distancia)} metros. Eu te aviso na hora exata de descer."
+        next_stage = 1
+        event_kind = "alert_sent"
+
+    if msg:
         from modules import inject_mock_gps
-        await inject_mock_gps(payload.sessionID, msg)
-        return {"status": "alert_sent", "distance": distancia, "target_lat": target_lat, "target_lng": target_lng}
-    
-    return {"status": "ok", "distance": distancia, "target_lat": target_lat, "target_lng": target_lng}
+        enviado = await inject_mock_gps(payload.sessionID, msg)
+        if enviado:
+            if active_state is not None:
+                if event_kind == "overshoot_alert":
+                    active_state["overshoot_alerted"] = True
+                else:
+                    active_state["alert_stage"] = next_stage
+                    # Ao chegar no ponto de descida (estágio 2), registra telemetria anonimizada do tempo real da viagem
+                    if next_stage == 2 and active_state.get("boarded_at_ts") and not active_state.get("telemetry_recorded"):
+                        try:
+                            from modules.urbes import _get_current_day_key
+                            now_dt = datetime.now()
+                            day_type, _ = _get_current_day_key(now_dt)
+                            actual_sec = int(time.time() - float(active_state["boarded_at_ts"]))
+                            b_lat = active_state.get("boarding_lat")
+                            b_lng = active_state.get("boarding_lng")
+                            seg_dist = int(haversine(float(b_lat), float(b_lng), float(target_lat), float(target_lng))) if b_lat is not None and b_lng is not None else None
+                            recorded = record_transit_observation(
+                                line_code=str(active_state.get("current_line") or ""),
+                                boarding_stop=str(active_state.get("boarding_stop_name") or ""),
+                                arrival_stop=str(target_stop_name or ""),
+                                day_type=day_type,
+                                hour_bucket=now_dt.hour,
+                                actual_sec=actual_sec,
+                                predicted_sec=active_state.get("predicted_leg_sec"),
+                                distance_m=seg_dist,
+                            )
+                            if recorded:
+                                active_state["telemetry_recorded"] = True
+                        except Exception as tel_err:
+                            print(f"[Telemetria] aviso ao registrar observação: {tel_err}", flush=True)
+                save_session_state_only(payload.userID, payload.sessionID, active_state)
+            alert_summary = (
+                f"Alerta GPS ({event_kind}, estágio {next_stage}) para {payload.sessionID}: "
+                f"{int(distancia)}m até {target_stop_name} (vel={speed_kmh} km/h, raios={int(effective_proximity)}m/{int(effective_arrival)}m)"
+            )
+            print(alert_summary, flush=True)
+            record_app_log("WARN" if event_kind == "overshoot_alert" else "INFO", "gps-alert", alert_summary)
+            return {
+                "status": event_kind,
+                "stage": next_stage,
+                "distance": distancia,
+                "speed_kmh": speed_kmh,
+                "effective_proximity_m": int(effective_proximity),
+                "effective_arrival_m": int(effective_arrival),
+                "target_stop_name": target_stop_name,
+                "target_lat": target_lat,
+                "target_lng": target_lng,
+            }
+
+    return {
+        "status": "ok",
+        "stage": current_stage,
+        "distance": distancia,
+        "speed_kmh": speed_kmh,
+        "effective_proximity_m": int(effective_proximity),
+        "effective_arrival_m": int(effective_arrival),
+        "target_stop_name": target_stop_name,
+        "target_lat": target_lat,
+        "target_lng": target_lng,
+    }
 
 # Rota WebSocket nativa dedicada exclusivamente a manter um canal contínuo de áudio (Live Stream)
 @app.websocket("/ws/chat/{userID}/{sessionID}")
@@ -436,8 +770,15 @@ async def websocket_chat(
     sessionID: str,
     lat: Optional[float] = None,
     lng: Optional[float] = None,
+    accuracy: Optional[float] = None,
+    token: Optional[str] = None,
 ):
-    await process_audio_stream(websocket, userID, sessionID, lat=lat, lng=lng)
+    if is_auth_required():
+        claims = verify_auth_token(token or get_login_session_token(websocket.cookies.get(LOGIN_COOKIE, "")))
+        if not claims or claims.get("sub") != userID:
+            await websocket.close(code=4401)
+            return
+    await process_audio_stream(websocket, userID, sessionID, lat=lat, lng=lng, accuracy=accuracy)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0")

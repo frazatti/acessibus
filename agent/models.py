@@ -8,3 +8,4 @@ class ChatRequest(BaseModel):
     message: str
     lat: Optional[float] = None
     lng: Optional[float] = None
+    accuracy: Optional[float] = None

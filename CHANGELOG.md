@@ -4,6 +4,85 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.7.0] - 2026-12-08
+
+### Alterado
+- Integra a nova navegação do protótipo, a identidade visual e os controles de tema, contraste e tamanho do texto.
+- Reúne conta, feedback do microfone e GPS nas configurações, com parâmetros avançados e botão de salvar.
+- Preserva a sessão do navegador após recarregar e permite sair da conta, integrando a autenticação com o backend SQLite.
+- Mantém a precisão do GPS e o encerramento de chamadas ociosas da versão anterior.
+
+## [1.6.0] - 2026-12-08
+
+### Added
+- **Alerta de chegada no ponto de embarque (`boarding` → `in_transit`)** em `/update-position`: avisa quando o passageiro chega a até 35 m do ponto de embarque e detecta automaticamente a entrada no ônibus para iniciar o monitoramento da descida.
+- **Telemetria anonimizada de tempo real de viagem (`transit_telemetry` no SQLite, LGPD-safe):** registra tempos reais de trechos sem `user_id`/`session_id`/IP e estima duração com **mediana ponderada por recência (meia-vida de 14 dias)**, **filtro IQR de outliers**, **faixa P25–P75** (`tempo_real_historico` em `buscarHorarios`), **fallback por velocidade real da linha × faixa horária** e calibração empírica por linha no `statusViagem` (além de `GET /admin/telemetry`).
+- **Reconexão resiliente no WebSocket de áudio (`agent/modules/runner.py`):** persiste o estado da viagem imediatamente no SQLite ao traçar rota/mudar estágio e injeta contexto silencioso ao reconectar no meio do trajeto, sem perder o destino.
+- **Histórico de viagens recentes e `planejarVolta`:** tabela `recent_trips` no SQLite + tools de voz/texto `listarViagensRecentes` e `planejarVolta` para inverter automaticamente a última viagem.
+- **Backup WAL-safe do SQLite e limpeza de cache no Painel Admin:** `GET /admin/backup` (via `sqlite3.Connection.backup()`), `POST /admin/cache/clear` (Urbes + Maps) e limpeza automática de sessões antigas (> 30 dias) na inicialização.
+- **Proteção de conta e toggle `REQUIRE_AUTH`:** novos endpoints `GET /auth/me` e `POST /auth/change-password` protegidos por `Authorization: Bearer <token>`, além do toggle `REQUIRE_AUTH` no Painel Admin para exigir token assinado também em `/chat`, `/favorites`, `/update-position` e `/ws/chat`.
+
+## [1.5.0] - 2026-12-08
+
+### Added
+- **Banco SQLite unificado (`agent/modules/db.py` em `sessions/acessibus.db`, modo WAL):** centraliza `users`, `favorites`, `audit_log`, `sessions` e `messages` com migração automática de `users.json` e históricos legados em JSON.
+- **Cadastro real de contas e autenticação assinada:** novos endpoints `POST /register` (rate-limited, protegido por toggle), `GET /auth/config` e `POST /admin/registration`; senhas com hash `scrypt` + salt (com upgrade transparente de hashes SHA-256 legados no login) e tokens assinados `HMAC-SHA256`.
+- **Toggle de cadastro de contas no Painel Admin (`/admin/`):** variável `ALLOW_REGISTRATION` (padrão `false`) controlável rapidamente nas abas **Visão Geral** e **Usuários**.
+- **Feriados nacionais, SP e Sorocaba na Urbes (`agent/modules/urbes.py`):** detecção automática de feriados fixos, móveis (Sexta-feira Santa e Corpus Christi via cálculo de Páscoa) e municipal (15/08 — Aniversário de Sorocaba), aplicando tabela de `domingo` e informando o nome do feriado ao agente.
+- **Rotas alternativas (Plano B) em `buscarHorarios`:** ativa `computeAlternativeRoutes: true` na Routes API v2 (mesmo custo de 1 chamada) e retorna o campo `alternativa` para o agente oferecer uma segunda opção de ônibus.
+
+### Changed
+- **Pool persistente de `httpx.AsyncClient` (`agent/acessibus/agent.py`):** reutiliza conexões HTTP/TLS (keep-alive) entre chamadas às APIs do Google Maps e encerra o pool no shutdown do FastAPI, reduzindo latência nas chamadas de voz.
+
+## [1.4.1] - 2026-12-08
+
+### Fixed
+- Normalização de códigos de linha vindos do GTFS do Google Maps com prefixo extra (ex.: `T30` → `30` via tabela oficial da Urbes), preservando linhas que realmente usam letra (`T240`, `D210`, `A181`) e garantindo cruzamento de horários e plataforma da Urbes também para essas linhas.
+
+## [1.4.0] - 2026-12-08
+
+### Added
+- **Raio de alerta dinâmico por velocidade do ônibus** em `/update-position` e `runner.py`: calcula a velocidade real via `gps_trail` (com suavização EMA) para garantir ~35 s de antecedência no estágio 1 (`300–900 m`) e ~10 s no estágio 2 (`50–220 m`), evitando avisos tardios em avenidas rápidas e rodovias.
+- **Aba de Logs em Tempo Real no Painel Admin (`/admin/`):** endpoint `GET /admin/logs` com ring-buffer em memória (150 entradas), captura automática de erros/avisos (`gemini-live`, `ws-receive`, `chat`, `gps-alert`, `gps-transfer`) e filtros por nível (`Todos`, `Erros`, `Avisos`, `Info`).
+- **Locais Favoritos com SQLite (`agent/modules/favorites.py` em `sessions/acessibus.db`):** endpoints REST (`GET/POST/DELETE /favorites/{userID}`), tools por voz (`salvarLocalFavorito`, `listarLocaisFavoritos`, `removerLocalFavorito`) e resolução automática de apelidos (ex.: *"minha casa"*) em `buscarPlaceId` com custo zero de API.
+
+## [1.3.0] - 2026-12-08
+
+### Added
+- Alerta proativo de **"passou do ponto"** (`overshoot_alert`) no `/update-position` quando o ônibus entra na zona de aproximação e volta a se afastar `> 120 m` do ponto mínimo registrado.
+- Suporte completo a **baldeação** (`transit_legs`): salva todos os trechos `TRANSIT` na sessão, avança automaticamente para o próximo ônibus após concluir o desembarque do trecho atual, e adiciona a tool `avancarProximaEtapa`.
+- Janela deslizante com **compactação automática de contexto** (`conversation_summary` em lotes de 4+ turnos excedentes) no histórico do chat em `agent/modules/runner.py` (`MAX_CHAT_HISTORY_TURNS`, padrão `16`), e nova tool `buscarHistoricoConversa` (busca sem acento no histórico completo salvo em disco).
+
+### Changed
+- Todas as tools do agente em `agent/acessibus/agent.py` migradas para `async def` com `httpx.AsyncClient` e paralelismo via `asyncio.gather` (Places Nearby + Urbes horários/itinerário + Reverse Geocode executados simultaneamente sem bloquear o event loop de áudio Live).
+
+## [1.2.0] - 2026-12-07
+
+### Added
+- Módulo `agent/modules/maps_cache.py` com cache persistente de `Place ID` (7 dias), cache geográfico por grade (~11 m) para `searchNearby` (24h) e `reverse_geocode` (10 min), skip automático de `searchNearby` quando o ponto já tem nome conhecido, e cache por sessão no `statusViagem` (< 100 m / < 45 s).
+- KPI **Cache Maps (Hit Rate)** no painel `/admin/` (`GET /admin/overview`) exibindo hits, misses, taxa de acerto e Place IDs cacheados.
+- Variável `ROUTES_TRAFFIC_AWARE` configurável no `/admin/` (padrão `false` = SKU Essentials da Routes API v2, ~50% mais barato).
+- Auto-desconexão da sessão de áudio Live após 5 minutos de inatividade mutada no frontend, evitando consumo ocioso de créditos Gemini Live.
+
+## [1.1.1] - 2026-12-07
+
+### Added
+- Aviso de baixa precisão de GPS (`GPS com precisão baixa` em alto contraste com `role="status"` quando `accuracy > 50 m`, mantendo os metros exatos nas configurações) e envio de `accuracy` para o backend, permitindo que `obterLocalizacaoAtual` oriente o agente a confirmar o endereço com o passageiro quando a precisão estiver acima de `80 m`.
+
+## [1.1.0] - 2026-12-07
+
+### Added
+- Migração das rotas para **Google Maps Routes API v2** (`LESS_WALKING` / `FEWER_TRANSFERS`, `X-Goog-FieldMask` enxuto) e **Places API (New)** (`searchText` + `searchNearby` para pontos de referência conhecidos).
+- Integração com a **Urbes (Sorocaba)** em `agent/modules/urbes.py` com cache em disco (24h para horários e 7d para itinerários, plataforma e ponto no terminal), cruzamento automático em `buscarHorarios` e tools `consultarHorariosUrbes` e `consultarItinerarioUrbes`.
+- Novas tools de navegação: `orientarDirecaoPonto` (trajetória real de caminhada + bússola do celular) e `statusViagem` (distância real pelo trajeto das ruas com trânsito ao vivo `TRAFFIC_AWARE` + estimativa específica para ônibus).
+- Painel administrativo `/admin/` protegido por `ADMIN_TOKEN` (variáveis de ambiente em tempo real, manutenção, sessões ativas, usuários e auditoria).
+- Governança e versionamento automático: `AGENTS.md`, `tools/version.mjs` e `.githooks/pre-commit`, além do script leve sem Docker `run-local.bat`.
+
+### Changed
+- Atualização para `google-adk==2.16.0` e `google-genai==3.7.0`, eliminando o monkey patch de `GeminiLlmConnection` em `agent/main.py` e enxugando `agent/requirements.txt` para apenas as dependências diretas.
+- Máquina de alertas de desembarque (`/update-position`) corrigida para mirar o `arrival_stop` exato do ônibus com controle de estágios sem spam, e loop de envio GPS no frontend corrigido para não resetar em movimento.
+- CORS configurável via `ALLOWED_ORIGINS`, `README.md` sincronizado com `main` e atualizado, e limpeza de arquivos de log e testes exploratórios antigos.
+
 ## [1.0.0] - 2026-12-03
 
 ### Added

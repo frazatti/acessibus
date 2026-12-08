@@ -29,6 +29,7 @@ export function GpsSettings({ status, enabled, onToggle, advanced, onSave, isMoc
       lng: Number(form.get('lng')),
       interval: Number(form.get('interval')),
       initialDelay: Number(form.get('initialDelay')),
+      custom: advanced.custom || Number(form.get('lat')) !== advanced.lat || Number(form.get('lng')) !== advanced.lng,
     });
   }
 

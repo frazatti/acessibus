@@ -1,13 +1,16 @@
 {
   "name": "prototipo-front",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.7.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "prepare": "node ../tools/version.mjs --install-hook",
+    "version:check": "node ../tools/version.mjs --check",
+    "version:bump": "node ../tools/version.mjs"
   },
   "dependencies": {
     "react": "^19.2.4",

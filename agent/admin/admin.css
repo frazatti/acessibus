@@ -288,6 +288,11 @@ th {
   color: #fde68a;
 }
 
+.badge.err {
+  border-color: var(--danger);
+  color: #fca5a5;
+}
+
 .panel-empty {
   display: flex;
   justify-content: center;

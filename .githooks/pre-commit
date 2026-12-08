@@ -1,0 +1,9 @@
+#!/bin/sh
+# Todo commit deve subir a versão do projeto e preencher sua seção no CHANGELOG.md (AGENTS.md §6).
+# Ativado com `node tools/version.mjs --install-hook` (ou `npm install` em prototipo-front/).
+# Pular uma única vez (ex: --amend): git commit --no-verify
+if ! command -v node >/dev/null 2>&1; then
+  echo "pre-commit: Node não encontrado; checagem de versão pulada (AGENTS.md §6)." >&2
+  exit 0
+fi
+exec node tools/version.mjs --pre-commit

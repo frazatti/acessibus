@@ -1,5 +1,6 @@
 const STORAGE_KEY = 'acessibus_admin_token';
 let currentTab = 'overview';
+let currentLogLevel = 'ALL';
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -96,14 +97,32 @@ async function renderOverview() {
       <div class="card">
         <div class="kpi-label">Usuários Cadastrados</div>
         <div class="kpi-value">${data.users_count}</div>
-        <div class="kpi-sub">users.json</div>
+        <div class="kpi-sub">SQLite · Cadastro ${data.allow_registration ? 'aberto' : 'fechado'}</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Cache Maps (Hit Rate)</div>
+        <div class="kpi-value">${data.maps_cache ? `${data.maps_cache.hit_rate_pct}%` : '0%'}</div>
+        <div class="kpi-sub">${data.maps_cache ? `${data.maps_cache.hits} hits · ${data.maps_cache.misses} misses · ${data.maps_cache.place_ids_cached} Place IDs` : 'Sem dados'}</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Telemetria Anonimizada</div>
+        <div class="kpi-value">${data.telemetry_samples ?? 0}</div>
+        <div class="kpi-sub">${data.telemetry_lines ?? 0} linha(s) com tempos reais · Auth rotas: ${data.require_auth ? 'Obrigatório' : 'Opcional'}</div>
       </div>
     </div>
 
     <div class="card">
       <h3>Ações Rápidas do Servidor</h3>
-      <p class="hint">O modo manutenção bloqueia novas mensagens de chat temporariamente. O reinício encerra o processo e o Docker Compose sobe novamente em ~2 segundos.</p>
+      <p class="hint">O modo manutenção bloqueia novas mensagens de chat temporariamente. O backup baixa uma cópia consistente (WAL-safe) do banco SQLite.</p>
       <div class="actions-row">
+        <button id="btn-toggle-reg" class="btn ${data.allow_registration ? 'btn-warning' : 'btn-primary'}" type="button">
+          ${data.allow_registration ? 'Desabilitar Cadastro de Contas' : 'Habilitar Cadastro de Contas'}
+        </button>
+        <button id="btn-toggle-auth" class="btn ${data.require_auth ? 'btn-warning' : ''}" type="button">
+          ${data.require_auth ? 'Auth nas Rotas: Obrigatório' : 'Auth nas Rotas: Opcional'}
+        </button>
+        <button id="btn-backup-db" class="btn btn-primary" type="button">Baixar Backup (.db)</button>
+        <button id="btn-clear-cache" class="btn" type="button">Limpar Cache (Urbes + Maps)</button>
         <button id="btn-toggle-maint" class="btn btn-warning" type="button">
           ${data.maintenance ? 'Desativar Modo Manutenção' : 'Ativar Modo Manutenção'}
         </button>
@@ -111,6 +130,68 @@ async function renderOverview() {
       </div>
     </div>
   `;
+
+  $('#btn-toggle-reg').onclick = async () => {
+    try {
+      await api('registration', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: !data.allow_registration }),
+      });
+      showToast(`Cadastro público de contas ${!data.allow_registration ? 'habilitado' : 'desabilitado'}.`);
+      await renderOverview();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  };
+
+  $('#btn-toggle-auth').onclick = async () => {
+    const next = !data.require_auth;
+    if (next && !confirm('Exigir token Bearer em todas as rotas de usuário (/chat, /favorites, /update-position, /ws)? Certifique-se de que o frontend já envia o token.')) return;
+    try {
+      await api('require-auth', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: next }),
+      });
+      showToast(`Proteção obrigatória por token ${next ? 'ativada' : 'desativada'}.`);
+      await renderOverview();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  };
+
+  $('#btn-backup-db').onclick = async () => {
+    try {
+      const res = await fetch('./backup', {
+        headers: { Authorization: `Bearer ${getToken()}` },
+      });
+      if (!res.ok) throw new Error(`Erro HTTP ${res.status} ao gerar backup`);
+      const blob = await res.blob();
+      const cd = res.headers.get('content-disposition') || '';
+      const m = cd.match(/filename="?([^"]+)"?/i);
+      const fname = m ? m[1] : 'acessibus-backup.db';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fname;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast(`Backup ${fname} baixado com sucesso.`);
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  };
+
+  $('#btn-clear-cache').onclick = async () => {
+    try {
+      await api('cache/clear', { method: 'POST' });
+      showToast('Caches da Urbes e Google Maps limpos.');
+      await renderOverview();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  };
 
   $('#btn-toggle-maint').onclick = async () => {
     try {
@@ -258,6 +339,18 @@ async function renderUsers() {
 
   $('#tab-users').innerHTML = `
     <div class="card" style="margin-bottom:1.25rem;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+        <div>
+          <h3 style="margin:0 0 0.25rem 0;">Cadastro Público de Contas (<code>POST /register</code>)</h3>
+          <p class="hint" style="margin:0;">Status atual: <strong>${data.allow_registration ? 'Habilitado (aberto)' : 'Desabilitado (somente admin cria contas)'}</strong></p>
+        </div>
+        <button id="btn-users-toggle-reg" class="btn ${data.allow_registration ? 'btn-warning' : 'btn-primary'}" type="button">
+          ${data.allow_registration ? 'Desabilitar Cadastro' : 'Habilitar Cadastro'}
+        </button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:1.25rem;">
       <h3>Adicionar Usuário</h3>
       <form id="user-form" class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr));align-items:end;">
         <div class="field">
@@ -289,6 +382,19 @@ async function renderUsers() {
     </div>
   `;
 
+  $('#btn-users-toggle-reg').onclick = async () => {
+    try {
+      await api('registration', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: !data.allow_registration }),
+      });
+      showToast(`Cadastro público de contas ${!data.allow_registration ? 'habilitado' : 'desabilitado'}.`);
+      await renderUsers();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  };
+
   $('#user-form').onsubmit = async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -319,6 +425,55 @@ async function renderUsers() {
       } catch (err) {
         showToast(err.message, true);
       }
+    };
+  });
+}
+
+async function renderLogs() {
+  const data = await api(`logs?level=${encodeURIComponent(currentLogLevel)}&limit=100`);
+  const badgeClass = (lvl) => (lvl === 'ERROR' ? 'err' : lvl === 'WARN' ? 'warn' : 'ok');
+  const rows = data.logs.length
+    ? data.logs.map((entry) => `
+        <tr>
+          <td style="white-space:nowrap;">${new Date(entry.ts * 1000).toLocaleString('pt-BR')}</td>
+          <td><span class="badge ${badgeClass(entry.level)}">${escapeHtml(entry.level)}</span></td>
+          <td><code>${escapeHtml(entry.source)}</code></td>
+          <td style="word-break:break-word;">${escapeHtml(entry.message)}</td>
+        </tr>
+      `).join('')
+    : `<tr><td colspan="4" style="color:var(--muted);text-align:center;">Nenhum log encontrado para este filtro.</td></tr>`;
+
+  const levels = [
+    ['ALL', 'Todos'],
+    ['ERROR', 'Erros'],
+    ['WARN', 'Avisos'],
+    ['INFO', 'Info'],
+  ];
+  const filterBtns = levels.map(([val, lbl]) => `
+    <button type="button" class="btn ${currentLogLevel === val ? 'btn-primary' : ''} btn-log-filter" data-lvl="${val}">${lbl}</button>
+  `).join('');
+
+  $('#tab-logs').innerHTML = `
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;margin-bottom:1rem;">
+        <h3 style="margin:0;">Logs do Backend em Tempo Real</h3>
+        <div class="actions-row">${filterBtns}</div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Data/Hora</th><th>Nível</th><th>Origem</th><th>Mensagem</th></tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  $$('.btn-log-filter').forEach((btn) => {
+    btn.onclick = () => {
+      currentLogLevel = btn.dataset.lvl;
+      renderLogs();
     };
   });
 }
@@ -361,6 +516,7 @@ async function loadCurrentTab() {
     else if (currentTab === 'env') await renderEnv();
     else if (currentTab === 'sessions') await renderSessions();
     else if (currentTab === 'users') await renderUsers();
+    else if (currentTab === 'logs') await renderLogs();
     else if (currentTab === 'audit') await renderAudit();
   } catch (err) {
     showToast(err.message, true);

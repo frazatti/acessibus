@@ -86,7 +86,9 @@ try {
 
         $env:VITE_API_TARGET = "http://127.0.0.1:8000"
         $env:VITE_WS_TARGET = "ws://127.0.0.1:8000"
-        Write-Host "      Backend PID: $($backendProc.Id) | http://localhost:8000" -ForegroundColor DarkGray
+        Write-Host "      Backend PID: $($backendProc.Id) | http://localhost:8000/health" -ForegroundColor DarkGray
+        Write-Host "      App:         http://localhost:5173" -ForegroundColor Cyan
+        Write-Host "      Admin:       http://localhost:5173/admin/" -ForegroundColor Cyan
     } else {
         Write-Host "[1/2] Modo RemoteApi ativo (usando proxy padrão em acessibus.org)." -ForegroundColor Yellow
         Remove-Item Env:VITE_API_TARGET -ErrorAction SilentlyContinue

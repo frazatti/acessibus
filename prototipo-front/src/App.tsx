@@ -58,16 +58,25 @@ export default function App() {
   // GPS/Bússola Real States
   const isRealGpsEnabled = isAuthenticated && preferences.gps;
   const [hasGpsFix, setHasGpsFix] = useState(false);
-  const [gpsStatus, setGpsStatus] = useState("Obtendo localização GPS...");
-  const [currentPos, setCurrentPos] = useState<{ lat: number; lng: number; heading: number | null }>({
-    lat: 0, lng: 0, heading: null
+  const [gpsStatus, setGpsStatus] = useState(() => "geolocation" in navigator
+    ? "Obtendo localização GPS..."
+    : "GPS não suportado neste navegador");
+  const [currentPos, setCurrentPos] = useState<{ lat: number; lng: number; heading: number | null; accuracy: number | null }>({
+    lat: 0, lng: 0, heading: null, accuracy: null
   });
-  const currentPosRef = useRef<{ lat: number; lng: number; heading: number | null; hasFix: boolean }>({
-    lat: 0, lng: 0, heading: null, hasFix: false
+  const currentPosRef = useRef<{ lat: number; lng: number; heading: number | null; gpsHeading: number | null; accuracy: number | null; updatedAt: number; hasFix: boolean }>({
+    lat: 0, lng: 0, heading: null, gpsHeading: null, accuracy: null, updatedAt: 0, hasFix: false
   });
   const targetPos = preferences.advancedGps;
   const mockDelay = targetPos.interval;
   const mockStartDelay = targetPos.initialDelay;
+
+  const targetPosRef = useRef({ lat: targetPos.lat, lng: targetPos.lng, custom: targetPos.custom });
+
+  useEffect(() => {
+    targetPosRef.current = { lat: targetPos.lat, lng: targetPos.lng, custom: targetPos.custom };
+  }, [targetPos]);
+
   const [isMocking, setIsMocking] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -75,6 +84,7 @@ export default function App() {
   const streamRef = useRef<MediaStream | null>(null);
   const silenceSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const silenceFramesToSendRef = useRef(0);
+  const lastVoiceActivityRef = useRef<number>(Date.now());
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', isDarkMode ? 'dark' : 'light');
@@ -146,44 +156,80 @@ export default function App() {
   // Sensor Tracking (GPS e Bússola)
   useEffect(() => {
     let watchId: number | undefined;
+    let stopped = false;
 
     if (isRealGpsEnabled) {
       if ("geolocation" in navigator) {
         const onPositionSuccess = (pos: GeolocationPosition) => {
+          if (stopped) return;
           const lat = pos.coords.latitude;
           const lng = pos.coords.longitude;
+          const accuracy = typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : null;
+          const now = Date.now();
+          const prev = currentPosRef.current;
+
+          // Evita que uma leitura grosseira (rede/antena > 150m) sobrescreva um fix GPS preciso recente (<= 50m)
+          if (
+            prev.hasFix &&
+            prev.accuracy !== null &&
+            prev.accuracy <= 50 &&
+            accuracy !== null &&
+            accuracy > 150 &&
+            now - prev.updatedAt < 15000
+          ) {
+            return;
+          }
+
+          const gpsHeading =
+            typeof pos.coords.heading === 'number' &&
+            !Number.isNaN(pos.coords.heading) &&
+            typeof pos.coords.speed === 'number' &&
+            pos.coords.speed >= 0.8
+              ? pos.coords.heading
+              : currentPosRef.current.gpsHeading;
+
           setHasGpsFix(true);
-          setGpsStatus("GPS ativo");
-          setCurrentPos(prev => {
-            const next = { ...prev, lat, lng };
-            currentPosRef.current = { ...next, hasFix: true };
+          setGpsStatus(
+            accuracy !== null
+              ? (accuracy > 50 ? `GPS com precisão baixa (±${Math.round(accuracy)} m)` : `GPS ativo (±${Math.round(accuracy)} m)`)
+              : "GPS ativo"
+          );
+          setCurrentPos(curr => {
+            const next = { ...curr, lat, lng, accuracy };
+            currentPosRef.current = { ...next, gpsHeading, updatedAt: now, hasFix: true };
             return next;
           });
 
-          // Envia atualização imediata de localização se o WebSocket de voz estiver aberto
+          // Envia atualização imediata de localização + bússola/trajetória se o WebSocket de voz estiver aberto
           if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-            wsRef.current.send(JSON.stringify({ type: "LOCATION", lat, lng }));
+            wsRef.current.send(JSON.stringify({
+              type: "LOCATION",
+              lat,
+              lng,
+              heading: currentPosRef.current.heading,
+              gpsHeading,
+              accuracy,
+            }));
           }
         };
 
         const onPositionError = (err: GeolocationPositionError) => {
+          if (stopped) return;
           console.error("Erro GPS:", err);
           setGpsStatus("GPS indisponível (verifique a permissão de localização)");
         };
 
         navigator.geolocation.getCurrentPosition(onPositionSuccess, onPositionError, {
           enableHighAccuracy: true,
-          timeout: 10000,
-          maximumAge: 30000
+          timeout: 15000,
+          maximumAge: 0
         });
 
         watchId = navigator.geolocation.watchPosition(
           onPositionSuccess,
           onPositionError,
-          { enableHighAccuracy: true, maximumAge: 10000 }
+          { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
         );
-      } else {
-        setGpsStatus("GPS não suportado neste navegador");
       }
 
       const handleOrientation = (e: DeviceOrientationEvent) => {
@@ -198,41 +244,49 @@ export default function App() {
       window.addEventListener('deviceorientation', handleOrientation);
 
       return () => {
+        stopped = true;
+        currentPosRef.current.hasFix = false;
         if (watchId !== undefined) navigator.geolocation.clearWatch(watchId);
         window.removeEventListener('deviceorientation', handleOrientation);
       };
-    } else {
-      setGpsStatus("GPS desativado");
     }
   }, [isRealGpsEnabled]);
 
-  // Sincronização GPS com Backend
+  // Sincronização GPS com Backend (lê refs para não resetar o intervalo a cada movimento/bússola)
   useEffect(() => {
-    let interval: ReturnType<typeof setInterval> | undefined;
-    if (isRealGpsEnabled && isRecording && hasGpsFix) {
-      interval = setInterval(async () => {
-        try {
-          await fetch("/api/update-position", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              sessionID: credentials.sessionId,
-              lat: currentPos.lat,
-              lng: currentPos.lng,
-              heading: currentPos.heading,
-              targetLat: targetPos.lat,
-              targetLng: targetPos.lng
-            })
-          });
-        } catch (e) {
-          console.error("Erro ao enviar posição real:", e);
+    if (!isRealGpsEnabled || !isRecording) return;
+
+    const sendPosition = async () => {
+      const pos = currentPosRef.current;
+      if (!pos.hasFix) return;
+      const target = targetPosRef.current;
+      try {
+        const body: Record<string, unknown> = {
+          sessionID: credentials.sessionId,
+          userID: credentials.userId,
+          lat: pos.lat,
+          lng: pos.lng,
+          heading: pos.heading,
+          gpsHeading: pos.gpsHeading,
+          accuracy: pos.accuracy,
+        };
+        if (target.custom) {
+          body.targetLat = target.lat;
+          body.targetLng = target.lng;
         }
-      }, 5000); // Sincroniza a cada 5 segundos
-    }
-    return () => {
-      if (interval) clearInterval(interval);
+        await fetch("/api/update-position", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+      } catch (e) {
+        console.error("Erro ao enviar posição real:", e);
+      }
     };
-  }, [isRealGpsEnabled, isRecording, hasGpsFix, currentPos, targetPos, credentials.sessionId]);
+
+    const interval = setInterval(sendPosition, 5000);
+    return () => clearInterval(interval);
+  }, [isRealGpsEnabled, isRecording, credentials.sessionId, credentials.userId]);
 
 
   // Loop do Mock de Viagem (Dispara a injeção a cada X segundos se ativado)
@@ -322,7 +376,8 @@ export default function App() {
       const wsHost = window.location.host;
 
       const pos = currentPosRef.current;
-      const gpsQuery = pos.hasFix ? `?lat=${encodeURIComponent(pos.lat)}&lng=${encodeURIComponent(pos.lng)}` : '';
+      const accParam = pos.accuracy !== null ? `&accuracy=${encodeURIComponent(Math.round(pos.accuracy))}` : '';
+      const gpsQuery = pos.hasFix ? `?lat=${encodeURIComponent(pos.lat)}&lng=${encodeURIComponent(pos.lng)}${accParam}` : '';
       const socket = new WebSocket(`${protocol}//${wsHost}/ws/chat/${credentials.userId}/${credentials.sessionId}${gpsQuery}`);
 
       wsRef.current = socket;
@@ -340,12 +395,16 @@ export default function App() {
           socket.send(JSON.stringify({
             type: "LOCATION",
             lat: currentPosRef.current.lat,
-            lng: currentPosRef.current.lng
+            lng: currentPosRef.current.lng,
+            heading: currentPosRef.current.heading,
+            gpsHeading: currentPosRef.current.gpsHeading,
+            accuracy: currentPosRef.current.accuracy
           }));
         }
 
         setIsRecording(true);
         setIsMuted(false);
+        lastVoiceActivityRef.current = Date.now();
         silenceFramesToSendRef.current = 6;
         confirmMicrophone(true);
         setAudioStatus("Ouvindo... Toque novamente no microfone para enviar");
@@ -417,6 +476,7 @@ export default function App() {
           const currentTime = audioContext.currentTime;
           if (nextPlayTime < currentTime) nextPlayTime = currentTime;
 
+          lastVoiceActivityRef.current = Date.now();
           source.start(nextPlayTime);
           nextPlayTime += audioBuf.duration;
 
@@ -511,6 +571,14 @@ export default function App() {
 
   // Alterna fala por toque/clique simples (100% compatível com TalkBack e VoiceOver)
   const handleMicToggle = () => {
+    // No iOS/Safari, solicita permissão da bússola dentro do gesto do usuário
+    const DeviceOrientationWithPerm = DeviceOrientationEvent as unknown as {
+      requestPermission?: () => Promise<string>;
+    };
+    if (typeof DeviceOrientationWithPerm?.requestPermission === 'function') {
+      DeviceOrientationWithPerm.requestPermission().catch(() => {});
+    }
+
     if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
       audioContextRef.current.resume().catch(e => console.error("Erro ao resumir AudioContext:", e));
     }
@@ -520,6 +588,7 @@ export default function App() {
     } else if (isMuted) {
       setIsMuted(false);
       confirmMicrophone(true);
+      lastVoiceActivityRef.current = Date.now();
       silenceFramesToSendRef.current = 6;
       setAudioStatus("Ouvindo... Toque novamente no microfone para enviar");
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -528,6 +597,7 @@ export default function App() {
     } else {
       setIsMuted(true);
       confirmMicrophone(false);
+      lastVoiceActivityRef.current = Date.now();
       silenceFramesToSendRef.current = 6;
       setAudioStatus("Microfone pausado. Aguardando resposta ou toque para falar novamente");
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -538,6 +608,22 @@ export default function App() {
 
   const handleMicToggleRef = useRef(handleMicToggle);
   handleMicToggleRef.current = handleMicToggle;
+
+  // Encerra sessão Live ociosa após 5 minutos sem atividade (economiza cota da API)
+  const stopRecordingRef = useRef(stopRecording);
+  stopRecordingRef.current = stopRecording;
+
+  useEffect(() => {
+    if (!isRecording) return;
+    const IDLE_MS = 5 * 60 * 1000;
+    const timer = setInterval(() => {
+      if (isMutedRef.current && Date.now() - lastVoiceActivityRef.current >= IDLE_MS) {
+        stopRecordingRef.current();
+        setAudioStatus("Chamada encerrada por inatividade. Toque no microfone para falar.");
+      }
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [isRecording]);
 
   // Atalho de Teclado para alternar microfone (Espaço, quando não está em input/botão)
   useEffect(() => {
@@ -577,6 +663,9 @@ export default function App() {
       if (pos.hasFix) {
         bodyPayload.lat = pos.lat;
         bodyPayload.lng = pos.lng;
+        if (pos.accuracy !== null) {
+          bodyPayload.accuracy = pos.accuracy;
+        }
       }
 
       const response = await fetch("/api/chat", {
@@ -791,6 +880,9 @@ export default function App() {
             <div className="voice-intro">
               <h1 id="screen-title" className="voice-title">Assistente por voz</h1>
               <p>Toque no microfone e pergunte, por exemplo: “Quando passa o próximo ônibus?”</p>
+                <div role="status" aria-live="polite">
+                  {isRealGpsEnabled && hasGpsFix && currentPos.accuracy !== null && currentPos.accuracy > 50 ? gpsStatus : null}
+                </div>
             </div>
             <button
               type="button"
@@ -913,7 +1005,11 @@ export default function App() {
               <GpsSettings
                 status={gpsStatus}
                 enabled={preferences.gps}
-                onToggle={gps => changePreferences({ gps }, gps ? 'Localização ativada.' : 'Localização desativada.')}
+                onToggle={gps => {
+                  setHasGpsFix(false);
+                  if (gps && "geolocation" in navigator) setGpsStatus('Obtendo localização GPS...');
+                  changePreferences({ gps }, gps ? 'Localização ativada.' : 'Localização desativada.');
+                }}
                 advanced={preferences.advancedGps}
                 onSave={advancedGps => changePreferences({ advancedGps }, 'Parâmetros de GPS salvos.')}
                 isMocking={isMocking}

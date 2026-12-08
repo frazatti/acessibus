@@ -11,7 +11,7 @@ const defaults = {
   micSound: false,
   micVibration: false,
   gps: true,
-  advancedGps: { lat: -23.48152, lng: -47.40052, interval: 8, initialDelay: 30 },
+  advancedGps: { lat: -23.48152, lng: -47.40052, interval: 8, initialDelay: 30, custom: false },
 };
 
 export type Preferences = typeof defaults;
