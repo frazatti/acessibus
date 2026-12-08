@@ -45,10 +45,22 @@ if (-not (Test-Path $VenvPython)) {
     Push-Location $AgentDir
     try {
         python -m venv .venv
-        & $VenvPython -m pip install --upgrade pip
-        & $VenvPython -m pip install -r requirements.txt
+        if ($LASTEXITCODE -ne 0) {
+            throw "Falha ao criar o ambiente virtual do backend."
+        }
     } finally {
         Pop-Location
+    }
+}
+
+if (-not $RemoteApi) {
+    & $VenvPython -m pip show uvicorn *> $null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[Setup] Instalando dependencias do backend..." -ForegroundColor Yellow
+        & $VenvPython -m pip install -r (Join-Path $AgentDir "requirements.txt")
+        if ($LASTEXITCODE -ne 0) {
+            throw "Falha ao instalar as dependencias do backend."
+        }
     }
 }
 
