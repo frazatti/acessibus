@@ -293,6 +293,16 @@ a:focus-visible {
   max-width: 41ch;
 }
 
+@media (max-width: 959px) {
+  .auth-brand-logo-wrap {
+    margin-bottom: 1.25rem;
+  }
+
+  .auth-headline {
+    margin-bottom: 1rem;
+  }
+}
+
 /* Em telas mobile baixas, esconde o subtítulo longo para tudo caber em 100dvh sem rolagem */
 @media (max-width: 959px) and (max-height: 760px) {
   .auth-lead {

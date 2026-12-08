@@ -4,6 +4,11 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.7.3] - 2026-12-08
+
+### Alterado
+- Aumenta o espaçamento entre a logo, o título e a descrição no painel de login em telas móveis.
+
 ## [1.7.2] - 2026-12-08
 
 ### Adicionado
