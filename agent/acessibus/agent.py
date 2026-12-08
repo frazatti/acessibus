@@ -4,6 +4,7 @@ import requests
 from typing import Optional, Union
 from datetime import datetime, timezone
 from dotenv import load_dotenv, find_dotenv
+import math
 import os
 
 # find_dotenv() busca o arquivo .env navegando para as pastas pais até a raiz
@@ -28,15 +29,31 @@ else:
 # Verifica e carrega as chaves de API do Google Maps para acesso aos serviços
 gmaps = googlemaps.Client(key=API_MAPS)
 
-def _buscar_referencia_proxima(lat: float, lng: float, raio_metros: float = 160.0, nome_atual: str = "") -> Optional[str]:
-    """Usa Places API (New) searchNearby filtrando apenas terminais e marcos conhecidos (evita lojinhas desconhecidas)."""
+def _haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    R = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * R * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def _buscar_referencia_proxima(
+    lat: float,
+    lng: float,
+    raio_geral: float = 60.0,
+    raio_terminal: float = 150.0,
+    nome_atual: str = "",
+) -> Optional[str]:
+    """Usa Places API (New) searchNearby com raio restrito (60m geral / 150m terminais) para evitar referências distantes."""
     try:
+        max_radius = max(float(raio_geral), float(raio_terminal))
         resp = requests.post(
             "https://places.googleapis.com/v1/places:searchNearby",
             headers={
                 "Content-Type": "application/json",
                 "X-Goog-Api-Key": API_MAPS,
-                "X-Goog-FieldMask": "places.displayName,places.primaryType,places.types",
+                "X-Goog-FieldMask": "places.displayName,places.primaryType,places.types,places.location",
             },
             json={
                 "includedTypes": [
@@ -57,7 +74,7 @@ def _buscar_referencia_proxima(lat: float, lng: float, raio_metros: float = 160.
                 "locationRestriction": {
                     "circle": {
                         "center": {"latitude": float(lat), "longitude": float(lng)},
-                        "radius": float(raio_metros),
+                        "radius": max_radius,
                     }
                 },
                 "rankPreference": "DISTANCE",
@@ -80,25 +97,30 @@ def _buscar_referencia_proxima(lat: float, lng: float, raio_metros: float = 160.
             if not name or len(name.strip()) < 4:
                 return False
             low = name.strip().lower()
-            # Ignora nomes que são apenas endereços de rua ou iguais ao nome atual
             if low.startswith(("rua ", "r. ", "av.", "avenida ", "rod.", "estrada ")):
                 return False
             if nome_atual_low and low in nome_atual_low:
                 return False
             return True
 
-        # 1. Prioriza terminais/estações de transporte com nome real
+        def dist_m(place: dict) -> float:
+            loc = place.get("location") or {}
+            if loc.get("latitude") is None or loc.get("longitude") is None:
+                return max_radius + 1
+            return _haversine_m(float(lat), float(lng), float(loc["latitude"]), float(loc["longitude"]))
+
+        # 1. Prioriza terminais/estações de transporte dentro de `raio_terminal`
         for p in places:
             p_types = set(p.get("types") or [])
             if p.get("primaryType") in transit_types or (p_types & transit_types):
                 name = (p.get("displayName") or {}).get("text", "")
-                if is_valid_name(name):
+                if is_valid_name(name) and dist_m(p) <= raio_terminal:
                     return name
 
-        # 2. Caso contrário, retorna o marco conhecido mais próximo (hospital, shopping, praça, mercado, etc.)
+        # 2. Demais marcos conhecidos somente se estiverem dentro de `raio_geral`
         for p in places:
             name = (p.get("displayName") or {}).get("text", "")
-            if is_valid_name(name):
+            if is_valid_name(name) and dist_m(p) <= raio_geral:
                 return name
 
         return None
@@ -135,7 +157,7 @@ def obterLocalizacaoAtual(tool_context=None) -> dict:
             resultado = gmaps.reverse_geocode((lat, lng), language="pt-BR")
 
         endereco = resultado[0].get("formatted_address", f"{lat},{lng}") if resultado else f"{lat},{lng}"
-        referencia = _buscar_referencia_proxima(lat, lng, raio_metros=120.0, nome_atual=endereco)
+        referencia = _buscar_referencia_proxima(lat, lng, raio_geral=50.0, raio_terminal=50.0, nome_atual=endereco)
         print(f"GPS resolvido: ({lat}, {lng}) -> {endereco} (ref: {referencia})", flush=True)
         resp_loc = {
             "disponivel": True,
@@ -336,14 +358,14 @@ def buscarHorarios(
                         dep_latlng = (dep_stop_obj.get("location") or {}).get("latLng") or {}
                         dep_ref = None
                         if dep_latlng.get("latitude") is not None:
-                            dep_ref = _buscar_referencia_proxima(dep_latlng["latitude"], dep_latlng["longitude"], raio_metros=160.0, nome_atual=dep_stop)
+                            dep_ref = _buscar_referencia_proxima(dep_latlng["latitude"], dep_latlng["longitude"], raio_geral=60.0, raio_terminal=150.0, nome_atual=dep_stop)
 
                         arr_stop_obj = sd.get("arrivalStop") or {}
                         arr_stop = arr_stop_obj.get("name", "")
                         arr_latlng = (arr_stop_obj.get("location") or {}).get("latLng") or {}
                         arr_ref = None
                         if arr_latlng.get("latitude") is not None:
-                            arr_ref = _buscar_referencia_proxima(arr_latlng["latitude"], arr_latlng["longitude"], raio_metros=160.0, nome_atual=arr_stop)
+                            arr_ref = _buscar_referencia_proxima(arr_latlng["latitude"], arr_latlng["longitude"], raio_geral=60.0, raio_terminal=150.0, nome_atual=arr_stop)
 
                         if arr_latlng.get("latitude") is not None and stop_name == "destino":
                             target_lat = arr_latlng["latitude"]
