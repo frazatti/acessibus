@@ -4,6 +4,16 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.3.0] - 2026-12-08
+
+### Added
+- Alerta proativo de **"passou do ponto"** (`overshoot_alert`) no `/update-position` quando o ônibus entra na zona de aproximação e volta a se afastar `> 120 m` do ponto mínimo registrado.
+- Suporte completo a **baldeação** (`transit_legs`): salva todos os trechos `TRANSIT` na sessão, avança automaticamente para o próximo ônibus após concluir o desembarque do trecho atual, e adiciona a tool `avancarProximaEtapa`.
+- Janela deslizante com **compactação automática de contexto** (`conversation_summary` em lotes de 4+ turnos excedentes) no histórico do chat em `agent/modules/runner.py` (`MAX_CHAT_HISTORY_TURNS`, padrão `16`), e nova tool `buscarHistoricoConversa` (busca sem acento no histórico completo salvo em disco).
+
+### Changed
+- Todas as tools do agente em `agent/acessibus/agent.py` migradas para `async def` com `httpx.AsyncClient` e paralelismo via `asyncio.gather` (Places Nearby + Urbes horários/itinerário + Reverse Geocode executados simultaneamente sem bloquear o event loop de áudio Live).
+
 ## [1.2.0] - 2026-12-07
 
 ### Added

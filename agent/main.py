@@ -356,28 +356,87 @@ async def update_position(payload: PositionRequest):
     distancia = haversine(payload.lat, payload.lng, target_lat, target_lng)
     proximity_meters, arrival_meters = get_alert_distances()
 
+    # Atualiza menor distância já observada para detectar "passou do ponto"
+    prev_min = active_state.get("min_distance_seen") if active_state is not None else None
+    min_dist = distancia if prev_min is None else min(float(prev_min), distancia)
+    if active_state is not None:
+        active_state["min_distance_seen"] = min_dist
+
+    transit_legs = (active_state.get("transit_legs") or []) if active_state is not None else []
+    leg_index = int(active_state.get("current_leg_index", 0)) if active_state is not None else 0
+    has_next_leg = bool(transit_legs and (leg_index + 1) < len(transit_legs))
+
     # Controle de estágios para avisar apenas 1 vez em cada faixa (sem spam a cada 5s)
     # 0 = longe | 1 = aviso de aproximação enviado | 2 = aviso de descida imediata enviado
     current_stage = int(active_state.get("alert_stage", 0)) if active_state is not None else 0
+
+    # Se já concluiu a perna atual de baldeação e se afastou > 120m do ponto, avança automaticamente para o próximo ônibus
+    if active_state is not None and current_stage == 2 and has_next_leg and distancia > 120:
+        from acessibus.agent import _apply_leg_to_state
+        next_leg = transit_legs[leg_index + 1]
+        _apply_leg_to_state(active_state, next_leg, leg_index + 1)
+        print(
+            f"Baldeação avançada automaticamente para etapa {leg_index + 2}/{len(transit_legs)}: "
+            f"linha {next_leg.get('linha', '')} -> {next_leg.get('target_stop_name')}",
+            flush=True,
+        )
+        return {
+            "status": "next_leg_started",
+            "leg_index": leg_index + 1,
+            "total_legs": len(transit_legs),
+            "target_stop_name": next_leg.get("target_stop_name"),
+            "target_lat": next_leg.get("target_lat"),
+            "target_lng": next_leg.get("target_lng"),
+        }
+
     msg = None
     next_stage = current_stage
+    event_kind = "ok"
 
-    if distancia < arrival_meters and current_stage < 2:
-        msg = f"Atenção! Você está chegando agora no ponto de descida ({target_stop_name}), a cerca de {int(distancia)} metros. Já pode puxar o sinal para descer."
+    # Detecção de "passou do ponto": já entrou na zona de aproximação e agora está se afastando > 120m do mínimo
+    overshoot_alerted = bool(active_state.get("overshoot_alerted")) if active_state is not None else False
+    if (
+        current_stage >= 1
+        and not overshoot_alerted
+        and not (current_stage == 2 and has_next_leg)
+        and distancia > (min_dist + 120)
+        and distancia > (arrival_meters + 120)
+    ):
+        msg = (
+            f"Atenção! Parece que o ônibus passou do seu ponto de descida ({target_stop_name}), "
+            f"pois você já está se afastando cerca de {int(distancia)} metros. "
+            "Quer que eu veja o próximo ponto para descer e recalcular o trajeto?"
+        )
+        event_kind = "overshoot_alert"
+    elif distancia < arrival_meters and current_stage < 2:
+        if has_next_leg:
+            next_line = transit_legs[leg_index + 1].get("linha") or "próximo ônibus"
+            msg = (
+                f"Atenção! Você está chegando agora no ponto de baldeação ({target_stop_name}), "
+                f"a cerca de {int(distancia)} metros. Puxe o sinal para descer e pegar a linha {next_line}."
+            )
+        else:
+            msg = f"Atenção! Você está chegando agora no ponto de descida ({target_stop_name}), a cerca de {int(distancia)} metros. Já pode puxar o sinal para descer."
         next_stage = 2
+        event_kind = "alert_sent"
     elif distancia < proximity_meters and current_stage < 1:
-        msg = f"Prepare-se! Você está se aproximando do ponto de descida ({target_stop_name}), a aproximadamente {int(distancia)} metros. Eu te aviso na hora exata de descer."
+        tipo_ponto = "ponto de baldeação" if has_next_leg else "ponto de descida"
+        msg = f"Prepare-se! Você está se aproximando do {tipo_ponto} ({target_stop_name}), a aproximadamente {int(distancia)} metros. Eu te aviso na hora exata de descer."
         next_stage = 1
+        event_kind = "alert_sent"
 
     if msg:
         from modules import inject_mock_gps
         enviado = await inject_mock_gps(payload.sessionID, msg)
         if enviado:
             if active_state is not None:
-                active_state["alert_stage"] = next_stage
-            print(f"Alerta GPS (estágio {next_stage}) enviado para {payload.sessionID}: {int(distancia)}m até {target_stop_name}", flush=True)
+                if event_kind == "overshoot_alert":
+                    active_state["overshoot_alerted"] = True
+                else:
+                    active_state["alert_stage"] = next_stage
+            print(f"Alerta GPS ({event_kind}, estágio {next_stage}) enviado para {payload.sessionID}: {int(distancia)}m até {target_stop_name}", flush=True)
             return {
-                "status": "alert_sent",
+                "status": event_kind,
                 "stage": next_stage,
                 "distance": distancia,
                 "target_stop_name": target_stop_name,

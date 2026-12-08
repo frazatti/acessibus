@@ -13,6 +13,7 @@ from google.adk.agents.live_request_queue import LiveRequestQueue
 import asyncio
 import json
 import math
+import os
 import time
 
 active_audio_sessions = {}
@@ -97,6 +98,52 @@ def record_user_telemetry(
 
     state["gps_trail"] = trail
 
+async def _compact_overflow_history(
+    prev_summary: str,
+    overflow_turns: list,
+) -> str:
+    """Compacta turnos antigos que saíram da janela deslizante em um resumo enxuto (economiza tokens)."""
+    try:
+        from google import genai
+        client = genai.Client()
+        model = os.getenv("TEXT_MODEL", "gemini-2.5-flash")
+
+        lines = []
+        for t in overflow_turns:
+            u = str(t.get("user", "")).strip()
+            a = str(t.get("agent", "")).strip()
+            if u or a:
+                lines.append(f"Usuário: {u}\nAcessiBus: {a[:300]}")
+
+        prompt = (
+            "Resuma em no máximo 5 tópicos curtos os fatos importantes da conversa abaixo "
+            "(endereços frequentes citados, destinos, linhas de ônibus já consultadas e preferências do passageiro). "
+            "Ignore saudações e textos genéricos. Seja extremamente conciso.\n\n"
+        )
+        if prev_summary:
+            prompt += f"Resumo anterior:\n{prev_summary}\n\n"
+        prompt += "Novas mensagens antigas para incorporar:\n" + "\n---\n".join(lines)
+
+        resp = await asyncio.to_thread(
+            client.models.generate_content,
+            model=model,
+            contents=prompt,
+        )
+        text = (getattr(resp, "text", None) or "").strip()
+        if text:
+            return text[:1200]
+    except Exception as e:
+        print(f"[Compaction] Aviso ao compactar histórico: {e}", flush=True)
+
+    # Fallback determinístico sem custo de API se a chamada falhar
+    fallback_bits = [prev_summary] if prev_summary else []
+    for t in overflow_turns[-4:]:
+        u = str(t.get("user", "")).strip()
+        if u:
+            fallback_bits.append(f"- Usuário perguntou: {u[:120]}")
+    return "\n".join(fallback_bits)[:1200]
+
+
 async def process_text_message(data: ChatRequest, isAudio: Optional[bool] = False):
     # Instância local para garantir isolamento entre requests
     local_service = InMemorySessionService()
@@ -106,6 +153,8 @@ async def process_text_message(data: ChatRequest, isAudio: Optional[bool] = Fals
     
     # Extrai o cognitivo do agente (é como se fosse a "memória de trabalho" da conversa)
     initial_state = saved_data.get("state", {}) if isinstance(saved_data, dict) else {}
+    initial_state["_user_id"] = data.userID
+    initial_state["_session_id"] = data.sessionID
 
     # Atualiza a localização real do usuário no estado da sessão, se enviada pelo frontend
     if data.lat is not None and data.lng is not None and not (data.lat == 0 and data.lng == 0):
@@ -114,7 +163,27 @@ async def process_text_message(data: ChatRequest, isAudio: Optional[bool] = Fals
         if data.accuracy is not None:
             initial_state["user_accuracy"] = float(data.accuracy)
 
-    # 2. Cria a sessão com o estado inicial
+    # Obter histórico de mensagens com janela deslizante + compactação do excedente
+    messages = saved_data.get("messages", []) if isinstance(saved_data, dict) else saved_data
+    try:
+        max_turns = max(2, int(os.getenv("MAX_CHAT_HISTORY_TURNS", "16")))
+    except ValueError:
+        max_turns = 16
+
+    if isinstance(messages, list) and len(messages) > max_turns:
+        overflow_count = len(messages) - max_turns
+        summarized_count = int(initial_state.get("summarized_count", 0))
+        # Só compacta em lotes de >= 4 turnos antigos para evitar chamadas extras a cada mensagem
+        if overflow_count - summarized_count >= 4 or (summarized_count == 0 and overflow_count > 0):
+            new_overflow = messages[summarized_count:overflow_count]
+            prev_summary = str(initial_state.get("conversation_summary", "") or "")
+            initial_state["conversation_summary"] = await _compact_overflow_history(prev_summary, new_overflow)
+            initial_state["summarized_count"] = overflow_count
+        recent_messages = messages[-max_turns:]
+    else:
+        recent_messages = messages if isinstance(messages, list) else []
+
+    # 2. Cria a sessão com o estado inicial (já incluindo eventual resumo compactado)
     session = await local_service.create_session(
         app_name=APP_NAME,
         user_id=data.userID,
@@ -122,10 +191,25 @@ async def process_text_message(data: ChatRequest, isAudio: Optional[bool] = Fals
         state=initial_state
     )
 
-    # Obter histórico de mensagens
-    messages = saved_data.get("messages", []) if isinstance(saved_data, dict) else saved_data
+    # Injeta o resumo compactado do histórico antigo antes da janela recente
+    summary_text = str(initial_state.get("conversation_summary", "") or "").strip()
+    if summary_text:
+        await local_service.append_event(
+            session=session,
+            event=Event(
+                author="user",
+                content=Content(role="user", parts=[Part(text=f"[Resumo do contexto anterior da conversa]\n{summary_text}")])
+            )
+        )
+        await local_service.append_event(
+            session=session,
+            event=Event(
+                author=APP_NAME,
+                content=Content(role="model", parts=[Part(text="Entendido, vou manter esse contexto em mente.")])
+            )
+        )
 
-    for msg in messages:
+    for msg in recent_messages:
         # Evento do Usuário
         await local_service.append_event(
             session=session,
@@ -191,6 +275,8 @@ async def process_audio_stream(
     
     saved_data = load_session_history(userID, sessionID)
     initial_state = saved_data.get("state", {}) if isinstance(saved_data, dict) else {}
+    initial_state["_user_id"] = userID
+    initial_state["_session_id"] = sessionID
 
     if lat is not None and lng is not None and not (lat == 0 and lng == 0):
         initial_state["user_lat"] = lat
