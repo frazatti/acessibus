@@ -1,4 +1,4 @@
-from fastapi import FastAPI, WebSocket, Request, HTTPException
+from fastapi import FastAPI, WebSocket, Request, Response, HTTPException
 from fastapi.responses import FileResponse, RedirectResponse
 import uvicorn
 import asyncio
@@ -23,6 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional, Union
 import hashlib
+import secrets
 import json
 import os
 import math
@@ -292,8 +293,13 @@ class LoginRequest(BaseModel):
     username: str
     password: str
 
+LOGIN_COOKIE = "acessibus_session"
+LOGIN_TTL = 12 * 60 * 60
+login_sessions: dict[str, tuple[float, dict[str, str]]] = {}
+
+
 @app.post("/login")
-async def login(payload: LoginRequest):
+async def login(payload: LoginRequest, request: Request, response: Response):
     # Simula autenticação segura
     users_path = os.path.join(os.path.dirname(__file__), "users.json")
     
@@ -310,16 +316,44 @@ async def login(payload: LoginRequest):
     user = next((u for u in users if u["username"] == payload.username and u["password_hash"] == password_hash), None)
     
     if user:
+        now = time.monotonic()
+        for token, (expires, _) in list(login_sessions.items()):
+            if expires <= now:
+                del login_sessions[token]
+        login_sessions.pop(request.cookies.get(LOGIN_COOKIE, ""), None)
+
+        account = {"name": user["name"], "username": user["username"]}
+        token = secrets.token_urlsafe(32)
+        login_sessions[token] = (now + LOGIN_TTL, account)
+        response.set_cookie(
+            LOGIN_COOKIE, token, httponly=True, samesite="lax",
+            secure=request.url.scheme == "https",
+        )
+        response.headers["Cache-Control"] = "no-store"
         return {
             "status": "success",
-            "token": "mock-jwt-token-12345", # Token fictício para a demo
-            "user": {
-                "name": user["name"],
-                "username": user["username"]
-            }
+            "user": account,
         }
     else:
         raise HTTPException(status_code=401, detail="Credenciais inválidas.")
+
+
+@app.get("/session")
+async def get_login_session(request: Request, response: Response):
+    token = request.cookies.get(LOGIN_COOKIE, "")
+    session = login_sessions.get(token)
+    if session is None or session[0] <= time.monotonic():
+        login_sessions.pop(token, None)
+        raise HTTPException(status_code=401, detail="Sessão expirada.")
+    response.headers["Cache-Control"] = "no-store"
+    return {"user": session[1]}
+
+
+@app.post("/logout", status_code=204)
+async def logout(request: Request, response: Response):
+    login_sessions.pop(request.cookies.get(LOGIN_COOKIE, ""), None)
+    response.delete_cookie(LOGIN_COOKIE)
+
 
 def haversine(lat1, lon1, lat2, lon2):
     R = 6371000  # Raio da Terra em metros
