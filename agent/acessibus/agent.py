@@ -245,12 +245,27 @@ async def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
     print(f"Buscando place id para: {endereco}", flush=True)
     user_lat = None
     user_lng = None
+    user_id = None
     if tool_context and hasattr(tool_context, "state"):
+        user_id = tool_context.state.get("_user_id")
         u_lat = tool_context.state.get("user_lat")
         u_lng = tool_context.state.get("user_lng")
         if u_lat is not None and u_lng is not None and not (u_lat == 0 and u_lng == 0):
             user_lat = float(u_lat)
             user_lng = float(u_lng)
+
+    # 0. Verifica primeiro nos favoritos salvos do usuário (SQLite local, custo zero de API!)
+    if user_id:
+        from modules.favorites import find_favorite
+        fav = await asyncio.to_thread(find_favorite, str(user_id), endereco)
+        if fav:
+            if fav.get("place_id"):
+                print(f"[Favoritos] '{endereco}' -> '{fav['alias']}' (place_id={fav['place_id']})", flush=True)
+                return fav["place_id"]
+            if fav.get("lat") is not None and fav.get("lng") is not None:
+                coords = f"{fav['lat']},{fav['lng']}"
+                print(f"[Favoritos] '{endereco}' -> '{fav['alias']}' ({coords})", flush=True)
+                return coords
 
     from modules.maps_cache import get_cached_place_id, set_cached_place_id
 
@@ -466,6 +481,63 @@ async def buscarHistoricoConversa(termo: str, limite: int = 5, tool_context=None
         "total_encontrado": len(matches),
         "resultados": recent_matches,
     }
+
+
+async def salvarLocalFavorito(apelido: str, endereco: Optional[str] = None, tool_context=None) -> dict:
+    """Salva um local favorito do usuário (ex: 'Casa', 'Trabalho', 'ASAC'). Se endereco não for informado, usa o GPS atual."""
+    if not tool_context or not hasattr(tool_context, "state"):
+        return {"ok": False, "erro": "Sessão indisponível."}
+
+    st = tool_context.state
+    user_id = str(st.get("_user_id") or "admin")
+    lat = None
+    lng = None
+    place_id = None
+    resolved_addr = (endereco or "").strip()
+
+    if not resolved_addr:
+        u_lat = st.get("user_lat")
+        u_lng = st.get("user_lng")
+        if u_lat is None or u_lng is None or (u_lat == 0 and u_lng == 0):
+            return {"ok": False, "erro": "GPS atual indisponível. Informe o endereço para salvar o favorito."}
+        lat = float(u_lat)
+        lng = float(u_lng)
+        resolved_addr = (await _reverse_geocode_cached_async(lat, lng)) or f"{lat},{lng}"
+    else:
+        pid = await buscarPlaceId(resolved_addr, tool_context=tool_context)
+        if pid and "," not in pid:
+            place_id = pid
+
+    from modules.favorites import save_favorite
+    try:
+        saved = await asyncio.to_thread(
+            save_favorite,
+            user_id=user_id,
+            alias=apelido,
+            address=resolved_addr,
+            lat=lat,
+            lng=lng,
+            place_id=place_id,
+        )
+        return {"ok": True, "favorito": saved}
+    except Exception as e:
+        return {"ok": False, "erro": str(e)}
+
+
+async def listarLocaisFavoritos(tool_context=None) -> dict:
+    """Lista todos os locais favoritos salvos pelo usuário (ex: Casa, Trabalho, ASAC)."""
+    user_id = str((tool_context.state.get("_user_id") if tool_context and hasattr(tool_context, "state") else None) or "admin")
+    from modules.favorites import list_favorites
+    items = await asyncio.to_thread(list_favorites, user_id)
+    return {"total": len(items), "favoritos": items}
+
+
+async def removerLocalFavorito(apelido: str, tool_context=None) -> dict:
+    """Remove um local favorito salvo pelo apelido."""
+    user_id = str((tool_context.state.get("_user_id") if tool_context and hasattr(tool_context, "state") else None) or "admin")
+    from modules.favorites import delete_favorite
+    removed = await asyncio.to_thread(delete_favorite, user_id, apelido)
+    return {"ok": removed, "apelido": apelido}
 
 
 async def avancarProximaEtapa(tool_context=None) -> dict:
@@ -987,6 +1059,9 @@ COMMON_TOOLS = [
     statusViagem,
     avancarProximaEtapa,
     buscarHistoricoConversa,
+    salvarLocalFavorito,
+    listarLocaisFavoritos,
+    removerLocalFavorito,
 ]
 
 acessiBusTextAgent = Agent(
@@ -1005,6 +1080,7 @@ acessiBusTextAgent = Agent(
     - Se o usuário perguntar "para que lado fica o ponto?", use `orientarDirecaoPonto`.
     - Se o usuário disser que já desceu/pegou o próximo ônibus numa baldeação, use `avancarProximaEtapa`.
     - Se o usuário perguntar sobre algo mencionado mais cedo na conversa que não esteja visível na janela recente, use `buscarHistoricoConversa`.
+    - Se o usuário pedir para salvar, listar ou remover um local favorito (ex: "salva onde estou como Casa", "quais meus favoritos?"), use `salvarLocalFavorito`, `listarLocaisFavoritos` ou `removerLocalFavorito`.
     - Dê as instruções em formato de Markdown usando **negrito** para destacar os nomes dos locais e ônibus.
     - Formate em bullet points curtos para facilitar a leitura.
 
@@ -1051,7 +1127,7 @@ acessiBusAudioAgent = Agent(
     - Seja literal, simples e direto: "O ônibus vai passar às 14 horas e 10 minutos. Ande até o ponto da Praça e pegue a linha Bairro."
     - Sempre que a rota informar `referencia_embarque` ou `referencia_desembarque` (como um terminal ou local conhecido), fale esse ponto de referência junto com a rua, pois facilita muito para o passageiro se localizar.
     - Sempre que a rota trouxer `horarios_oficiais_urbes`, verifique se bate com o horário do Maps; se divergir, avise o passageiro com o horário oficial de saída da Urbes. Se houver `plataforma_urbes` ou `ponto_urbes`, diga a plataforma e o ponto no terminal.
-    - Use `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto, `avancarProximaEtapa` se o passageiro avisar que já pegou o próximo ônibus numa baldeação, e `buscarHistoricoConversa` se precisarem relembrar algo falado antes na conversa.
+    - Use `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto, `avancarProximaEtapa` se o passageiro avisar que já pegou o próximo ônibus numa baldeação, `buscarHistoricoConversa` se precisarem relembrar algo falado antes na conversa, e `salvarLocalFavorito` / `listarLocaisFavoritos` / `removerLocalFavorito` para gerenciar favoritos por voz.
     """,
     tools=COMMON_TOOLS,
 )

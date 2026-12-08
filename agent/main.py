@@ -7,6 +7,9 @@ from modules.admin import (
     require_admin,
     record_audit,
     list_audit,
+    record_app_log,
+    list_app_logs,
+    install_log_capture,
     get_managed_env_view,
     save_runtime_env,
     is_maintenance_mode,
@@ -30,6 +33,8 @@ import logging
 import time
 
 START_TIME = time.time()
+install_log_capture()
+record_app_log("INFO", "startup", "Backend AcessiBus iniciado.")
 
 # Define que o limitador de requisições rastreará o IP dos usuários
 limiter = Limiter(key_func=get_remote_address)
@@ -228,6 +233,55 @@ async def admin_audit(request: Request):
     return {"events": list_audit()}
 
 
+@app.get("/admin/logs")
+async def admin_logs(request: Request, level: str = "ALL", limit: int = 100):
+    require_admin(request)
+    return {"logs": list_app_logs(level=level, limit=limit)}
+
+
+# ============================================================================
+# API de Locais Favoritos (SQLite em sessions/acessibus.db)
+# ============================================================================
+class FavoriteRequest(BaseModel):
+    alias: str
+    address: str
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    place_id: Optional[str] = None
+
+
+@app.get("/favorites/{userID}")
+async def get_favorites(userID: str):
+    from modules.favorites import list_favorites
+    return {"favorites": list_favorites(userID)}
+
+
+@app.post("/favorites/{userID}")
+async def upsert_favorite(userID: str, payload: FavoriteRequest):
+    from modules.favorites import save_favorite
+    try:
+        saved = save_favorite(
+            user_id=userID,
+            alias=payload.alias,
+            address=payload.address,
+            lat=payload.lat,
+            lng=payload.lng,
+            place_id=payload.place_id,
+        )
+        return {"ok": True, "favorite": saved}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/favorites/{userID}/{alias}")
+async def remove_favorite(userID: str, alias: str):
+    from modules.favorites import delete_favorite
+    removed = delete_favorite(userID, alias)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Favorito não encontrado.")
+    return {"ok": True}
+
+
 @app.post("/chat")
 # Aplica limite de requisições por IP (ex: 5 requisições por minuto) para evitar abusos
 @limiter.limit("5/minute") 
@@ -235,8 +289,12 @@ async def chat(request: Request, payload: ChatRequest):
     if is_maintenance_mode():
         raise HTTPException(status_code=503, detail="AcessiBus em manutenção no momento. Tente novamente em instantes.")
     # Redireciona o payload para o processador responsável apenas pelas respostas textuais
-    resposta = await process_text_message(payload)
-    return {"response": resposta}
+    try:
+        resposta = await process_text_message(payload)
+        return {"response": resposta}
+    except Exception as e:
+        record_app_log("ERROR", "chat", f"Erro no /chat ({payload.sessionID}): {e}")
+        raise
 
 class MockGpsRequest(BaseModel):
     sessionID: str
@@ -356,6 +414,18 @@ async def update_position(payload: PositionRequest):
     distancia = haversine(payload.lat, payload.lng, target_lat, target_lng)
     proximity_meters, arrival_meters = get_alert_distances()
 
+    # Raio dinâmico pela velocidade do ônibus (~35s de antecedência no estágio 1 e ~10s no estágio 2)
+    speed_ms = 0.0
+    if active_state is not None:
+        raw_speed = active_state.get("speed_ms")
+        speed_ts = float(active_state.get("speed_ts") or 0)
+        if raw_speed is not None and (time.time() - speed_ts) <= 30.0:
+            speed_ms = max(0.0, float(raw_speed))
+
+    effective_proximity = min(900.0, max(proximity_meters, speed_ms * 35.0))
+    effective_arrival = min(220.0, max(arrival_meters, speed_ms * 10.0))
+    speed_kmh = round(speed_ms * 3.6, 1)
+
     # Atualiza menor distância já observada para detectar "passou do ponto"
     prev_min = active_state.get("min_distance_seen") if active_state is not None else None
     min_dist = distancia if prev_min is None else min(float(prev_min), distancia)
@@ -375,11 +445,12 @@ async def update_position(payload: PositionRequest):
         from acessibus.agent import _apply_leg_to_state
         next_leg = transit_legs[leg_index + 1]
         _apply_leg_to_state(active_state, next_leg, leg_index + 1)
-        print(
+        log_msg = (
             f"Baldeação avançada automaticamente para etapa {leg_index + 2}/{len(transit_legs)}: "
-            f"linha {next_leg.get('linha', '')} -> {next_leg.get('target_stop_name')}",
-            flush=True,
+            f"linha {next_leg.get('linha', '')} -> {next_leg.get('target_stop_name')}"
         )
+        print(log_msg, flush=True)
+        record_app_log("INFO", "gps-transfer", f"{payload.sessionID}: {log_msg}")
         return {
             "status": "next_leg_started",
             "leg_index": leg_index + 1,
@@ -400,7 +471,7 @@ async def update_position(payload: PositionRequest):
         and not overshoot_alerted
         and not (current_stage == 2 and has_next_leg)
         and distancia > (min_dist + 120)
-        and distancia > (arrival_meters + 120)
+        and distancia > (effective_arrival + 120)
     ):
         msg = (
             f"Atenção! Parece que o ônibus passou do seu ponto de descida ({target_stop_name}), "
@@ -408,7 +479,7 @@ async def update_position(payload: PositionRequest):
             "Quer que eu veja o próximo ponto para descer e recalcular o trajeto?"
         )
         event_kind = "overshoot_alert"
-    elif distancia < arrival_meters and current_stage < 2:
+    elif distancia < effective_arrival and current_stage < 2:
         if has_next_leg:
             next_line = transit_legs[leg_index + 1].get("linha") or "próximo ônibus"
             msg = (
@@ -419,7 +490,7 @@ async def update_position(payload: PositionRequest):
             msg = f"Atenção! Você está chegando agora no ponto de descida ({target_stop_name}), a cerca de {int(distancia)} metros. Já pode puxar o sinal para descer."
         next_stage = 2
         event_kind = "alert_sent"
-    elif distancia < proximity_meters and current_stage < 1:
+    elif distancia < effective_proximity and current_stage < 1:
         tipo_ponto = "ponto de baldeação" if has_next_leg else "ponto de descida"
         msg = f"Prepare-se! Você está se aproximando do {tipo_ponto} ({target_stop_name}), a aproximadamente {int(distancia)} metros. Eu te aviso na hora exata de descer."
         next_stage = 1
@@ -434,11 +505,19 @@ async def update_position(payload: PositionRequest):
                     active_state["overshoot_alerted"] = True
                 else:
                     active_state["alert_stage"] = next_stage
-            print(f"Alerta GPS ({event_kind}, estágio {next_stage}) enviado para {payload.sessionID}: {int(distancia)}m até {target_stop_name}", flush=True)
+            alert_summary = (
+                f"Alerta GPS ({event_kind}, estágio {next_stage}) para {payload.sessionID}: "
+                f"{int(distancia)}m até {target_stop_name} (vel={speed_kmh} km/h, raios={int(effective_proximity)}m/{int(effective_arrival)}m)"
+            )
+            print(alert_summary, flush=True)
+            record_app_log("WARN" if event_kind == "overshoot_alert" else "INFO", "gps-alert", alert_summary)
             return {
                 "status": event_kind,
                 "stage": next_stage,
                 "distance": distancia,
+                "speed_kmh": speed_kmh,
+                "effective_proximity_m": int(effective_proximity),
+                "effective_arrival_m": int(effective_arrival),
                 "target_stop_name": target_stop_name,
                 "target_lat": target_lat,
                 "target_lng": target_lng,
@@ -448,6 +527,9 @@ async def update_position(payload: PositionRequest):
         "status": "ok",
         "stage": current_stage,
         "distance": distancia,
+        "speed_kmh": speed_kmh,
+        "effective_proximity_m": int(effective_proximity),
+        "effective_arrival_m": int(effective_arrival),
         "target_stop_name": target_stop_name,
         "target_lat": target_lat,
         "target_lng": target_lng,

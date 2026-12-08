@@ -55,6 +55,7 @@ jobs:
             agent/models.py \
             agent/acessibus/agent.py \
             agent/modules/admin.py \
+            agent/modules/favorites.py \
             agent/modules/maps_cache.py \
             agent/modules/runner.py \
             agent/modules/persistence.py \

@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
 import time
 from collections import deque
@@ -30,6 +31,44 @@ MANAGED_ENV_KEYS = {
 
 _admin_fails: Dict[str, Any] = {"count": 0, "reset_at": 0.0}
 _audit_log: deque = deque(maxlen=100)
+_app_logs: deque = deque(maxlen=150)
+
+
+def record_app_log(level: str, source: str, message: str) -> None:
+    lvl = (level or "INFO").upper()
+    if lvl not in ("INFO", "WARN", "ERROR"):
+        lvl = "INFO"
+    _app_logs.appendleft({
+        "ts": int(time.time()),
+        "level": lvl,
+        "source": str(source)[:40],
+        "message": str(message)[:600],
+    })
+
+
+def list_app_logs(level: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+    max_items = max(1, min(150, int(limit or 100)))
+    lvl = (level or "ALL").upper()
+    items = list(_app_logs)
+    if lvl in ("INFO", "WARN", "ERROR"):
+        items = [x for x in items if x["level"] == lvl]
+    return items[:max_items]
+
+
+class _AdminLogHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.levelno < logging.WARNING:
+            return
+        lvl = "ERROR" if record.levelno >= logging.ERROR else "WARN"
+        record_app_log(lvl, record.name, self.format(record))
+
+
+def install_log_capture() -> None:
+    root = logging.getLogger()
+    if not any(isinstance(h, _AdminLogHandler) for h in root.handlers):
+        handler = _AdminLogHandler()
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        root.addHandler(handler)
 
 
 def _sha256_bytes(text: str) -> bytes:

@@ -92,6 +92,17 @@ def record_user_telemetry(
         if moved >= 8.0:
             state["movement_bearing"] = _bearing_deg(last["lat"], last["lng"], float(lat), float(lng))
             state["movement_ts"] = now
+            dt = now - float(last.get("ts", now))
+            if 1.0 <= dt <= 60.0:
+                inst_speed = moved / dt
+                # Filtra saltos irreais de GPS (> 126 km/h)
+                if inst_speed <= 35.0:
+                    prev_speed = state.get("speed_ms")
+                    state["speed_ms"] = round(
+                        (0.5 * float(prev_speed) + 0.5 * inst_speed) if prev_speed is not None else inst_speed,
+                        2,
+                    )
+                    state["speed_ts"] = now
             trail.append({"lat": float(lat), "lng": float(lng), "ts": now})
             if len(trail) > 6:
                 trail = trail[-6:]
@@ -346,6 +357,8 @@ async def process_audio_stream(
             pass
         except Exception as e:
             print(f"Erro no receive WS: {e}", flush=True)
+            from modules.admin import record_app_log
+            record_app_log("ERROR", "ws-receive", f"Sessão {sessionID}: {e}")
         finally:
             queue.close()
 
@@ -366,6 +379,8 @@ async def process_audio_stream(
                 print("Assistente encerrou a transmissão (Tudo OK).")
             else:
                 print(f"Erro no envio WS: {e}")
+                from modules.admin import record_app_log
+                record_app_log("ERROR", "gemini-live", f"Sessão {sessionID}: {e}")
 
     # Executa ambas rotinas paralelamente (leitura / escrita)
     try:

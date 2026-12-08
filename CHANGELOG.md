@@ -4,6 +4,13 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.4.0] - 2026-12-08
+
+### Added
+- **Raio de alerta dinâmico por velocidade do ônibus** em `/update-position` e `runner.py`: calcula a velocidade real via `gps_trail` (com suavização EMA) para garantir ~35 s de antecedência no estágio 1 (`300–900 m`) e ~10 s no estágio 2 (`50–220 m`), evitando avisos tardios em avenidas rápidas e rodovias.
+- **Aba de Logs em Tempo Real no Painel Admin (`/admin/`):** endpoint `GET /admin/logs` com ring-buffer em memória (150 entradas), captura automática de erros/avisos (`gemini-live`, `ws-receive`, `chat`, `gps-alert`, `gps-transfer`) e filtros por nível (`Todos`, `Erros`, `Avisos`, `Info`).
+- **Locais Favoritos com SQLite (`agent/modules/favorites.py` em `sessions/acessibus.db`):** endpoints REST (`GET/POST/DELETE /favorites/{userID}`), tools por voz (`salvarLocalFavorito`, `listarLocaisFavoritos`, `removerLocalFavorito`) e resolução automática de apelidos (ex.: *"minha casa"*) em `buscarPlaceId` com custo zero de API.
+
 ## [1.3.0] - 2026-12-08
 
 ### Added

@@ -1,5 +1,6 @@
 const STORAGE_KEY = 'acessibus_admin_token';
 let currentTab = 'overview';
+let currentLogLevel = 'ALL';
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -328,6 +329,55 @@ async function renderUsers() {
   });
 }
 
+async function renderLogs() {
+  const data = await api(`logs?level=${encodeURIComponent(currentLogLevel)}&limit=100`);
+  const badgeClass = (lvl) => (lvl === 'ERROR' ? 'err' : lvl === 'WARN' ? 'warn' : 'ok');
+  const rows = data.logs.length
+    ? data.logs.map((entry) => `
+        <tr>
+          <td style="white-space:nowrap;">${new Date(entry.ts * 1000).toLocaleString('pt-BR')}</td>
+          <td><span class="badge ${badgeClass(entry.level)}">${escapeHtml(entry.level)}</span></td>
+          <td><code>${escapeHtml(entry.source)}</code></td>
+          <td style="word-break:break-word;">${escapeHtml(entry.message)}</td>
+        </tr>
+      `).join('')
+    : `<tr><td colspan="4" style="color:var(--muted);text-align:center;">Nenhum log encontrado para este filtro.</td></tr>`;
+
+  const levels = [
+    ['ALL', 'Todos'],
+    ['ERROR', 'Erros'],
+    ['WARN', 'Avisos'],
+    ['INFO', 'Info'],
+  ];
+  const filterBtns = levels.map(([val, lbl]) => `
+    <button type="button" class="btn ${currentLogLevel === val ? 'btn-primary' : ''} btn-log-filter" data-lvl="${val}">${lbl}</button>
+  `).join('');
+
+  $('#tab-logs').innerHTML = `
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;margin-bottom:1rem;">
+        <h3 style="margin:0;">Logs do Backend em Tempo Real</h3>
+        <div class="actions-row">${filterBtns}</div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Data/Hora</th><th>Nível</th><th>Origem</th><th>Mensagem</th></tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  $$('.btn-log-filter').forEach((btn) => {
+    btn.onclick = () => {
+      currentLogLevel = btn.dataset.lvl;
+      renderLogs();
+    };
+  });
+}
+
 async function renderAudit() {
   const data = await api('audit');
   const rows = data.events.length
@@ -366,6 +416,7 @@ async function loadCurrentTab() {
     else if (currentTab === 'env') await renderEnv();
     else if (currentTab === 'sessions') await renderSessions();
     else if (currentTab === 'users') await renderUsers();
+    else if (currentTab === 'logs') await renderLogs();
     else if (currentTab === 'audit') await renderAudit();
   } catch (err) {
     showToast(err.message, true);
