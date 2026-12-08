@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { AppVersion } from './AppVersion';
 import { textSizes, type Preferences } from '../preferences';
 
 interface SettingsScreenProps {
@@ -116,6 +117,7 @@ export function SettingsScreen({ account, preferences, onChange, onNewConversati
         {isLoggingOut ? 'Saindo…' : 'Sair da conta'}
       </button>
       <div role="alert" className={logoutError ? 'error-message' : 'sr-only'}>{logoutError}</div>
+      <AppVersion />
     </div>
   );
 }

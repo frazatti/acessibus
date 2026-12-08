@@ -4,6 +4,12 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.7.2] - 2026-12-08
+
+### Adicionado
+- Exibe a versão do protótipo no rodapé de Configurações e do login.
+- Em telas largas, posiciona a versão no canto inferior esquerdo do painel de apresentação, com margem lateral.
+
 ## [1.7.1] - 2026-12-08
 
 ### Alterado

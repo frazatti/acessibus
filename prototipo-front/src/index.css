@@ -238,6 +238,13 @@ a:focus-visible {
   overflow-x: hidden;
 }
 
+.app-version {
+  text-align: center;
+  padding-block: 0.5rem 0.75rem;
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+}
+
 .auth-brand {
   position: relative;
   z-index: 1;
@@ -554,10 +561,21 @@ a:focus-visible {
     overflow: hidden;
   }
 
+  .auth-shell > .app-version {
+    grid-area: 1 / 1;
+    place-self: end start;
+    z-index: 2;
+    margin: 0.75rem;
+    margin-inline-start: 1.5rem;
+    padding: 0;
+    font-size: 0.75rem;
+  }
+
   .auth-brand {
+    grid-area: 1 / 1;
     height: 100%;
     min-height: 0;
-    padding: clamp(1.75rem, 3.8vh, 3rem) clamp(2.25rem, 4.5vw, 4.5rem) clamp(1.5rem, 3.2vh, 2.5rem);
+    padding: clamp(1.75rem, 3.8vh, 3rem) clamp(2.25rem, 4.5vw, 4.5rem) 2.5rem;
     gap: clamp(1.5rem, 3.6vh, 2.75rem);
     border-bottom: none;
     background: linear-gradient(105deg, var(--bg-auth-left) 0%, var(--bg-auth-left) 72%, var(--bg-surface) 100%);
@@ -588,6 +606,7 @@ a:focus-visible {
   }
 
   .auth-form-side {
+    grid-area: 1 / 2;
     height: 100%;
     min-height: 0;
     padding: clamp(3rem, 5.5vh, 4rem) clamp(2.25rem, 4.5vw, 5rem) clamp(1.5rem, 3vh, 2.5rem);
@@ -1062,6 +1081,16 @@ a:focus-visible {
   margin-inline: auto;
   display: grid;
   gap: 1rem;
+}
+
+.settings-layout {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+
+.settings-layout > .app-version {
+  margin-top: auto;
 }
 
 .screen-layout h1,

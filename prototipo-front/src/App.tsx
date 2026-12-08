@@ -7,6 +7,7 @@ import { loadPreferences, savePreferences, type Preferences } from './preference
 import { GpsSettings } from './components/GpsSettings';
 import { LoginForm } from './components/LoginForm';
 import { AcessiBusLogo } from './components/AcessiBusLogo';
+import { AppVersion } from './components/AppVersion';
 
 interface ChatMessage {
   sender: 'user' | 'agent';
@@ -831,6 +832,7 @@ export default function App() {
             </button>
           </div>
         </main>
+        <AppVersion />
       </div>
     );
   }
