@@ -3,10 +3,19 @@ import hmac
 import json
 import logging
 import os
+import re
 import time
 from collections import deque
 from typing import Any, Dict, List, Optional
 from fastapi import HTTPException, Request
+from modules.db import (
+    create_user_db,
+    delete_user_db,
+    list_audit_db,
+    list_users_db,
+    record_audit_db,
+    verify_user_credentials_db,
+)
 
 # Diretório persistido (montado em volume Docker `agent-data:/app/sessions`)
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -26,11 +35,11 @@ MANAGED_ENV_KEYS = {
     "PROXIMITY_ALERT_METERS": {"secret": False, "default": "300", "label": "Distância Alerta Proximidade (m)"},
     "ARRIVAL_ALERT_METERS": {"secret": False, "default": "50", "label": "Distância Alerta Chegada (m)"},
     "ROUTES_TRAFFIC_AWARE": {"secret": False, "default": "false", "label": "Trânsito ao vivo no statusViagem (true=Pro / false=Essentials)"},
+    "ALLOW_REGISTRATION": {"secret": False, "default": "false", "label": "Permitir Cadastro de Contas (true/false)"},
     "MAINTENANCE_MODE": {"secret": False, "default": "false", "label": "Modo Manutenção (true/false)"},
 }
 
 _admin_fails: Dict[str, Any] = {"count": 0, "reset_at": 0.0}
-_audit_log: deque = deque(maxlen=100)
 _app_logs: deque = deque(maxlen=150)
 
 
@@ -112,16 +121,11 @@ def require_admin(request: Request) -> str:
 
 
 def record_audit(action: str, detail: str = "", ip: str = "unknown") -> None:
-    _audit_log.appendleft({
-        "ts": int(time.time()),
-        "action": action,
-        "detail": detail,
-        "ip": ip,
-    })
+    record_audit_db(action, detail, ip)
 
 
 def list_audit() -> List[Dict[str, Any]]:
-    return list(_audit_log)
+    return list_audit_db(limit=100)
 
 
 def mask_secret(value: str) -> str:
@@ -181,7 +185,7 @@ def save_runtime_env(updates: Dict[str, str]) -> Dict[str, str]:
                 val = str(num)
             except ValueError:
                 raise HTTPException(status_code=400, detail=f"{key} deve ser um número entre 10 e 5000.")
-        if key in ("MAINTENANCE_MODE", "ROUTES_TRAFFIC_AWARE"):
+        if key in ("MAINTENANCE_MODE", "ROUTES_TRAFFIC_AWARE", "ALLOW_REGISTRATION"):
             val = "true" if val.lower() in ("true", "1", "yes", "on") else "false"
 
         os.environ[key] = val
@@ -212,6 +216,10 @@ def is_maintenance_mode() -> bool:
     return (os.getenv("MAINTENANCE_MODE", "false") or "false").lower() == "true"
 
 
+def is_registration_enabled() -> bool:
+    return (os.getenv("ALLOW_REGISTRATION", "false") or "false").lower() == "true"
+
+
 def get_alert_distances() -> tuple[float, float]:
     try:
         prox = float(os.getenv("PROXIMITY_ALERT_METERS", "300"))
@@ -224,52 +232,41 @@ def get_alert_distances() -> tuple[float, float]:
     return prox, arr
 
 
-def list_users() -> List[Dict[str, str]]:
-    if not os.path.exists(USERS_PATH):
-        return []
-    with open(USERS_PATH, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    return [
-        {"username": u.get("username", ""), "name": u.get("name", "")}
-        for u in data.get("users", [])
-    ]
+def list_users() -> List[Dict[str, Any]]:
+    return list_users_db()
 
 
-def add_user(username: str, name: str, password: str) -> None:
-    username = username.strip()
-    name = name.strip()
+def add_user(username: str, name: str, password: str) -> Dict[str, Any]:
+    username = (username or "").strip()
+    name = (name or "").strip()
     if len(username) < 2 or len(name) < 2 or len(password) < 4:
         raise HTTPException(status_code=400, detail="Usuário, nome (mín 2) e senha (mín 4) são obrigatórios.")
-
-    data = {"users": []}
-    if os.path.exists(USERS_PATH):
-        with open(USERS_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-    users = data.get("users", [])
-    if any(u.get("username") == username for u in users):
+    if not re.match(r"^[a-zA-Z0-9._-]{2,32}$", username):
+        raise HTTPException(status_code=400, detail="Usuário deve ter entre 2 e 32 caracteres (letras, números, '.', '_' ou '-').")
+    try:
+        return create_user_db(username, name, password)
+    except FileExistsError:
         raise HTTPException(status_code=409, detail=f"Usuário '{username}' já existe.")
 
-    users.append({
-        "username": username,
-        "name": name,
-        "password_hash": hashlib.sha256(password.encode("utf-8")).hexdigest(),
-    })
-    data["users"] = users
-    with open(USERS_PATH, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+
+def register_public_user(username: str, name: str, password: str) -> Dict[str, Any]:
+    username = (username or "").strip()
+    name = (name or "").strip()
+    if not re.match(r"^[a-zA-Z0-9._-]{3,32}$", username):
+        raise HTTPException(status_code=400, detail="Usuário deve ter entre 3 e 32 caracteres (letras, números, '.', '_' ou '-').")
+    if len(name) < 2 or len(name) > 80:
+        raise HTTPException(status_code=400, detail="Informe um nome válido (2 a 80 caracteres).")
+    if len(password) < 6:
+        raise HTTPException(status_code=400, detail="A senha deve ter pelo menos 6 caracteres.")
+    try:
+        return create_user_db(username, name, password)
+    except FileExistsError:
+        raise HTTPException(status_code=409, detail=f"Usuário '{username}' já está em uso.")
+
+
+def verify_user_credentials(username: str, password: str) -> Optional[Dict[str, str]]:
+    return verify_user_credentials_db(username, password)
 
 
 def delete_user(username: str) -> bool:
-    if not os.path.exists(USERS_PATH):
-        return False
-    with open(USERS_PATH, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    users = data.get("users", [])
-    filtered = [u for u in users if u.get("username") != username]
-    if len(filtered) == len(users):
-        return False
-    data["users"] = filtered
-    with open(USERS_PATH, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    return True
+    return delete_user_db(username)

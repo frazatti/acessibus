@@ -4,6 +4,18 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.5.0] - 2026-12-08
+
+### Added
+- **Banco SQLite unificado (`agent/modules/db.py` em `sessions/acessibus.db`, modo WAL):** centraliza `users`, `favorites`, `audit_log`, `sessions` e `messages` com migração automática de `users.json` e históricos legados em JSON.
+- **Cadastro real de contas e autenticação assinada:** novos endpoints `POST /register` (rate-limited, protegido por toggle), `GET /auth/config` e `POST /admin/registration`; senhas com hash `scrypt` + salt (com upgrade transparente de hashes SHA-256 legados no login) e tokens assinados `HMAC-SHA256`.
+- **Toggle de cadastro de contas no Painel Admin (`/admin/`):** variável `ALLOW_REGISTRATION` (padrão `false`) controlável rapidamente nas abas **Visão Geral** e **Usuários**.
+- **Feriados nacionais, SP e Sorocaba na Urbes (`agent/modules/urbes.py`):** detecção automática de feriados fixos, móveis (Sexta-feira Santa e Corpus Christi via cálculo de Páscoa) e municipal (15/08 — Aniversário de Sorocaba), aplicando tabela de `domingo` e informando o nome do feriado ao agente.
+- **Rotas alternativas (Plano B) em `buscarHorarios`:** ativa `computeAlternativeRoutes: true` na Routes API v2 (mesmo custo de 1 chamada) e retorna o campo `alternativa` para o agente oferecer uma segunda opção de ônibus.
+
+### Changed
+- **Pool persistente de `httpx.AsyncClient` (`agent/acessibus/agent.py`):** reutiliza conexões HTTP/TLS (keep-alive) entre chamadas às APIs do Google Maps e encerra o pool no shutdown do FastAPI, reduzindo latência nas chamadas de voz.
+
 ## [1.4.1] - 2026-12-08
 
 ### Fixed

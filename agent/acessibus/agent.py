@@ -32,6 +32,26 @@ else:
 # Verifica e carrega as chaves de API do Google Maps para acesso aos serviços
 gmaps = googlemaps.Client(key=API_MAPS)
 
+# Pool persistente de conexões HTTP/TLS (keep-alive) reutilizado por todas as tools assíncronas
+_http_client: Optional[httpx.AsyncClient] = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=30.0),
+            timeout=httpx.Timeout(12.0, connect=5.0),
+        )
+    return _http_client
+
+
+async def aclose_http_client() -> None:
+    global _http_client
+    if _http_client is not None and not _http_client.is_closed:
+        await _http_client.aclose()
+    _http_client = None
+
 
 def _haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     R = 6371000.0
@@ -91,21 +111,13 @@ async def _buscar_referencia_proxima_async(
             "X-Goog-FieldMask": "places.displayName,places.primaryType,places.types,places.location",
         }
 
-        if client is not None:
-            resp = await client.post(
-                "https://places.googleapis.com/v1/places:searchNearby",
-                headers=headers,
-                json=payload,
-                timeout=6.0,
-            )
-        else:
-            async with httpx.AsyncClient() as tmp_client:
-                resp = await tmp_client.post(
-                    "https://places.googleapis.com/v1/places:searchNearby",
-                    headers=headers,
-                    json=payload,
-                    timeout=6.0,
-                )
+        http_client = client if client is not None else _get_http_client()
+        resp = await http_client.post(
+            "https://places.googleapis.com/v1/places:searchNearby",
+            headers=headers,
+            json=payload,
+            timeout=6.0,
+        )
 
         if resp.status_code != 200:
             return None
@@ -290,17 +302,16 @@ async def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
                 }
             }
 
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                "https://places.googleapis.com/v1/places:searchText",
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Goog-Api-Key": API_MAPS,
-                    "X-Goog-FieldMask": "places.id,places.displayName,places.formattedAddress",
-                },
-                json=payload,
-                timeout=10.0,
-            )
+        resp = await _get_http_client().post(
+            "https://places.googleapis.com/v1/places:searchText",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": API_MAPS,
+                "X-Goog-FieldMask": "places.id,places.displayName,places.formattedAddress",
+            },
+            json=payload,
+            timeout=10.0,
+        )
         if resp.status_code == 200:
             places = resp.json().get("places") or []
             if places and places[0].get("id"):
@@ -377,17 +388,16 @@ async def _compute_route_distance_eta_async(
             use_traffic = (os.getenv("ROUTES_TRAFFIC_AWARE", "false") or "false").lower() == "true"
             body["routingPreference"] = "TRAFFIC_AWARE" if use_traffic else "TRAFFIC_UNAWARE"
 
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                "https://routes.googleapis.com/directions/v2:computeRoutes",
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Goog-Api-Key": API_MAPS,
-                    "X-Goog-FieldMask": "routes.distanceMeters,routes.duration,routes.localizedValues",
-                },
-                json=body,
-                timeout=8.0,
-            )
+        resp = await _get_http_client().post(
+            "https://routes.googleapis.com/directions/v2:computeRoutes",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": API_MAPS,
+                "X-Goog-FieldMask": "routes.distanceMeters,routes.duration,routes.localizedValues",
+            },
+            json=body,
+            timeout=8.0,
+        )
         if resp.status_code == 200:
             routes = resp.json().get("routes") or []
             if routes:
@@ -833,10 +843,13 @@ async def _enrich_transit_step_async(step: dict, client: httpx.AsyncClient) -> t
     if arr_ref and arr_ref.lower() not in arr_stop.lower():
         passo_onibus["referencia_desembarque"] = arr_ref
     if urbes_info:
-        passo_onibus["horarios_oficiais_urbes"] = {
+        horarios_urbes: dict = {
             "tipo_dia": urbes_info["tipo_dia"],
             "proximas_saidas": urbes_info["proximas_saidas"],
         }
+        if urbes_info.get("feriado"):
+            horarios_urbes["feriado"] = urbes_info["feriado"]
+        passo_onibus["horarios_oficiais_urbes"] = horarios_urbes
     if itin_info:
         plat = (itin_info.get("plataforma") or "").strip()
         ponto = (itin_info.get("ponto") or "").strip()
@@ -862,6 +875,36 @@ async def _enrich_transit_step_async(step: dict, client: httpx.AsyncClient) -> t
     return passo_onibus, leg_meta
 
 
+def _summarize_alternative_route(route: dict) -> Optional[dict]:
+    """Resume a rota alternativa (Plano B) sem chamadas extras de rede."""
+    leg = (route.get("legs") or [{}])[0]
+    loc_vals = route.get("localizedValues") or {}
+    steps = leg.get("steps") or []
+    linhas = []
+    for step in steps:
+        if step.get("travelMode") != "TRANSIT":
+            continue
+        td = step.get("transitDetails") or {}
+        sd = td.get("stopDetails") or {}
+        line = td.get("transitLine") or {}
+        td_loc = td.get("localizedValues") or {}
+        linhas.append({
+            "linha": line.get("nameShort") or line.get("name") or "",
+            "sentido": td.get("headsign", ""),
+            "ponto_embarque": (sd.get("departureStop") or {}).get("name", ""),
+            "horario_embarque": ((td_loc.get("departureTime") or {}).get("time") or {}).get("text", ""),
+            "ponto_desembarque": (sd.get("arrivalStop") or {}).get("name", ""),
+        })
+    if not linhas:
+        return None
+    return {
+        "duracao_total": (loc_vals.get("duration") or {}).get("text", route.get("duration")),
+        "distancia_total": (loc_vals.get("distance") or {}).get("text", f"{route.get('distanceMeters', 0)} m"),
+        "total_baldeacoes": max(0, len(linhas) - 1),
+        "onibus": linhas,
+    }
+
+
 async def buscarHorarios(
     id_origem: str,
     id_destino: str,
@@ -878,14 +921,14 @@ async def buscarHorarios(
         if u_lat is not None and u_lng is not None and not (u_lat == 0 and u_lng == 0):
             id_origem = f"{u_lat},{u_lng}"
 
-    # 1. Tenta Routes API v2 (computeRoutes) assíncrona com enriquecimento paralelo
+    # 1. Tenta Routes API v2 (computeRoutes) assíncrona com enriquecimento paralelo e rota alternativa
     try:
         routing_pref = "FEWER_TRANSFERS" if (preferencia or "").upper() == "FEWER_TRANSFERS" else "LESS_WALKING"
         body = {
             "origin": _build_waypoint(id_origem),
             "destination": _build_waypoint(id_destino),
             "travelMode": "TRANSIT",
-            "computeAlternativeRoutes": False,
+            "computeAlternativeRoutes": True,
             "languageCode": "pt-BR",
             "units": "METRIC",
             "transitPreferences": {
@@ -910,87 +953,92 @@ async def buscarHorarios(
             "routes.legs.steps.transitDetails",
         ])
 
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                "https://routes.googleapis.com/directions/v2:computeRoutes",
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Goog-Api-Key": API_MAPS,
-                    "X-Goog-FieldMask": field_mask,
-                },
-                json=body,
-                timeout=12.0,
-            )
+        client = _get_http_client()
+        resp = await client.post(
+            "https://routes.googleapis.com/directions/v2:computeRoutes",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": API_MAPS,
+                "X-Goog-FieldMask": field_mask,
+            },
+            json=body,
+            timeout=12.0,
+        )
 
-            if resp.status_code == 200:
-                routes = resp.json().get("routes") or []
-                if routes:
-                    route = routes[0]
-                    leg = (route.get("legs") or [{}])[0]
-                    loc_vals = route.get("localizedValues") or {}
-                    steps = leg.get("steps") or []
+        if resp.status_code == 200:
+            routes = resp.json().get("routes") or []
+            if routes:
+                route = routes[0]
+                leg = (route.get("legs") or [{}])[0]
+                loc_vals = route.get("localizedValues") or {}
+                steps = leg.get("steps") or []
 
-                    # Enriquece todos os passos de ônibus EM PARALELO
-                    transit_indices = [i for i, s in enumerate(steps) if s.get("travelMode") == "TRANSIT"]
-                    enriched_list = await asyncio.gather(
-                        *[_enrich_transit_step_async(steps[i], client) for i in transit_indices]
+                # Enriquece todos os passos de ônibus EM PARALELO
+                transit_indices = [i for i, s in enumerate(steps) if s.get("travelMode") == "TRANSIT"]
+                enriched_list = await asyncio.gather(
+                    *[_enrich_transit_step_async(steps[i], client) for i in transit_indices]
+                )
+                enriched_by_idx = {idx: res for idx, res in zip(transit_indices, enriched_list)}
+
+                passos = []
+                transit_legs = []
+                for i, step in enumerate(steps):
+                    if i in enriched_by_idx:
+                        passo_onibus, leg_meta = enriched_by_idx[i]
+                        passos.append(passo_onibus)
+                        if leg_meta:
+                            transit_legs.append(leg_meta)
+                    else:
+                        step_dist = (step.get("localizedValues") or {}).get("distance", {}).get("text", "")
+                        step_dur = (step.get("localizedValues") or {}).get("staticDuration", {}).get("text", "")
+                        instr = (step.get("navigationInstruction") or {}).get("instructions", "")
+                        passos.append({
+                            "modo": "CAMINHADA",
+                            "instrucao": instr,
+                            "distancia": step_dist,
+                            "duracao": step_dur,
+                        })
+
+                if not transit_legs:
+                    end_latlng = (leg.get("endLocation") or {}).get("latLng") or {}
+                    if end_latlng.get("latitude") is not None:
+                        transit_legs.append({
+                            "linha": "",
+                            "boarding_stop_name": None,
+                            "boarding_lat": None,
+                            "boarding_lng": None,
+                            "target_stop_name": "destino",
+                            "target_lat": end_latlng["latitude"],
+                            "target_lng": end_latlng["longitude"],
+                            "target_arrival_time": None,
+                        })
+
+                stop_name = transit_legs[0]["target_stop_name"] if transit_legs else "destino"
+                if tool_context and hasattr(tool_context, "state") and transit_legs:
+                    tool_context.state["transit_legs"] = transit_legs
+                    _apply_leg_to_state(tool_context.state, transit_legs[0], 0)
+                    print(
+                        f"[Routes API v2] {len(transit_legs)} perna(s) salva(s). 1ª descida: "
+                        f"'{stop_name}' ({transit_legs[0]['target_lat']}, {transit_legs[0]['target_lng']})",
+                        flush=True,
                     )
-                    enriched_by_idx = {idx: res for idx, res in zip(transit_indices, enriched_list)}
 
-                    passos = []
-                    transit_legs = []
-                    for i, step in enumerate(steps):
-                        if i in enriched_by_idx:
-                            passo_onibus, leg_meta = enriched_by_idx[i]
-                            passos.append(passo_onibus)
-                            if leg_meta:
-                                transit_legs.append(leg_meta)
-                        else:
-                            step_dist = (step.get("localizedValues") or {}).get("distance", {}).get("text", "")
-                            step_dur = (step.get("localizedValues") or {}).get("staticDuration", {}).get("text", "")
-                            instr = (step.get("navigationInstruction") or {}).get("instructions", "")
-                            passos.append({
-                                "modo": "CAMINHADA",
-                                "instrucao": instr,
-                                "distancia": step_dist,
-                                "duracao": step_dur,
-                            })
-
-                    if not transit_legs:
-                        end_latlng = (leg.get("endLocation") or {}).get("latLng") or {}
-                        if end_latlng.get("latitude") is not None:
-                            transit_legs.append({
-                                "linha": "",
-                                "boarding_stop_name": None,
-                                "boarding_lat": None,
-                                "boarding_lng": None,
-                                "target_stop_name": "destino",
-                                "target_lat": end_latlng["latitude"],
-                                "target_lng": end_latlng["longitude"],
-                                "target_arrival_time": None,
-                            })
-
-                    stop_name = transit_legs[0]["target_stop_name"] if transit_legs else "destino"
-                    if tool_context and hasattr(tool_context, "state") and transit_legs:
-                        tool_context.state["transit_legs"] = transit_legs
-                        _apply_leg_to_state(tool_context.state, transit_legs[0], 0)
-                        print(
-                            f"[Routes API v2] {len(transit_legs)} perna(s) salva(s). 1ª descida: "
-                            f"'{stop_name}' ({transit_legs[0]['target_lat']}, {transit_legs[0]['target_lng']})",
-                            flush=True,
-                        )
-
-                    return {
-                        "api": "routes_v2",
-                        "preferencia": routing_pref,
-                        "duracao_total": (loc_vals.get("duration") or {}).get("text", route.get("duration")),
-                        "distancia_total": (loc_vals.get("distance") or {}).get("text", f"{route.get('distanceMeters', 0)} m"),
-                        "total_baldeacoes": max(0, len(transit_legs) - 1),
-                        "ponto_desembarque": stop_name,
-                        "passos": passos,
-                    }
-            else:
-                print(f"[Routes API v2] status {resp.status_code}, usando fallback Directions Legacy: {resp.text[:200]}", flush=True)
+                resultado_rota: dict = {
+                    "api": "routes_v2",
+                    "preferencia": routing_pref,
+                    "duracao_total": (loc_vals.get("duration") or {}).get("text", route.get("duration")),
+                    "distancia_total": (loc_vals.get("distance") or {}).get("text", f"{route.get('distanceMeters', 0)} m"),
+                    "total_baldeacoes": max(0, len(transit_legs) - 1),
+                    "ponto_desembarque": stop_name,
+                    "passos": passos,
+                }
+                if len(routes) > 1:
+                    alt = _summarize_alternative_route(routes[1])
+                    if alt:
+                        resultado_rota["alternativa"] = alt
+                return resultado_rota
+        else:
+            print(f"[Routes API v2] status {resp.status_code}, usando fallback Directions Legacy: {resp.text[:200]}", flush=True)
     except Exception as e:
         print(f"[Routes API v2] erro ({e}), usando fallback Directions Legacy...", flush=True)
 
@@ -1078,7 +1126,8 @@ acessiBusTextAgent = Agent(
     **Regras de Comunicação (MUITO IMPORTANTE):**
     - Seja EXTREMAMENTE breve, direto e use linguagem do dia a dia.
     - Sempre que a rota trouxer `referencia_embarque` ou `referencia_desembarque` (ex: um terminal, praça ou local conhecido), cite esse ponto de referência junto com o endereço para facilitar a orientação.
-    - Sempre que a rota trouxer `horarios_oficiais_urbes`, cruze com o horário do Maps; se houver diferença, informe o horário oficial de saída da Urbes para o usuário não perder o ônibus. Se houver `plataforma_urbes` ou `ponto_urbes`, informe também (ex: Plataforma P.1, Ponto C).
+    - Sempre que a rota trouxer `horarios_oficiais_urbes`, cruze com o horário do Maps; se houver diferença, informe o horário oficial de saída da Urbes para o usuário não perder o ônibus. Se houver `feriado`, avise que hoje é feriado e vale a tabela de domingo. Se houver `plataforma_urbes` ou `ponto_urbes`, informe também (ex: Plataforma P.1, Ponto C).
+    - Se a rota trouxer `alternativa`, mencione brevemente que há um plano B (ex: outra linha/horário) caso o usuário prefira ou esteja apertado para pegar o primeiro ônibus.
     - Se o usuário perguntar apenas o horário de uma linha de Sorocaba (ex: "que horas sai o 52?"), use diretamente `consultarHorariosUrbes`.
     - Se o usuário perguntar por quais ruas/bairros uma linha passa ou qual plataforma/ponto no terminal, use `consultarItinerarioUrbes`.
     - Se o usuário perguntar "falta muito para descer?" ou "onde estou?", use `statusViagem`.
@@ -1131,7 +1180,8 @@ acessiBusAudioAgent = Agent(
     - NUNCA descreva seu processo mental ou cite nomes de ferramentas que está chamando em plano de fundo.
     - Seja literal, simples e direto: "O ônibus vai passar às 14 horas e 10 minutos. Ande até o ponto da Praça e pegue a linha Bairro."
     - Sempre que a rota informar `referencia_embarque` ou `referencia_desembarque` (como um terminal ou local conhecido), fale esse ponto de referência junto com a rua, pois facilita muito para o passageiro se localizar.
-    - Sempre que a rota trouxer `horarios_oficiais_urbes`, verifique se bate com o horário do Maps; se divergir, avise o passageiro com o horário oficial de saída da Urbes. Se houver `plataforma_urbes` ou `ponto_urbes`, diga a plataforma e o ponto no terminal.
+    - Sempre que a rota trouxer `horarios_oficiais_urbes`, verifique se bate com o horário do Maps; se divergir, avise o passageiro com o horário oficial de saída da Urbes. Se houver `feriado`, avise que hoje é feriado e os ônibus seguem horário de domingo. Se houver `plataforma_urbes` ou `ponto_urbes`, diga a plataforma e o ponto no terminal.
+    - Se a rota trouxer `alternativa`, cite rapidamente que há uma segunda opção (plano B) caso ele perca ou prefira outro ônibus.
     - Use `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto, `avancarProximaEtapa` se o passageiro avisar que já pegou o próximo ônibus numa baldeação, `buscarHistoricoConversa` se precisarem relembrar algo falado antes na conversa, e `salvarLocalFavorito` / `listarLocaisFavoritos` / `removerLocalFavorito` para gerenciar favoritos por voz.
     """,
     tools=COMMON_TOOLS,

@@ -1,12 +1,7 @@
-import os
-import sqlite3
 import time
 import unicodedata
 from typing import Any, Dict, List, Optional
-
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SESSIONS_DIR = os.path.join(BASE_DIR, "sessions")
-DB_PATH = os.path.join(SESSIONS_DIR, "acessibus.db")
+from modules.db import connect as _connect
 
 
 def _norm_key(text: str) -> str:
@@ -15,30 +10,6 @@ def _norm_key(text: str) -> str:
         if unicodedata.category(ch) != "Mn"
     )
     return " ".join(s.split())
-
-
-def _connect() -> sqlite3.Connection:
-    os.makedirs(SESSIONS_DIR, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS favorites (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id TEXT NOT NULL,
-            alias_norm TEXT NOT NULL,
-            alias TEXT NOT NULL,
-            address TEXT NOT NULL,
-            lat REAL,
-            lng REAL,
-            place_id TEXT,
-            updated_at INTEGER NOT NULL,
-            UNIQUE(user_id, alias_norm)
-        )
-        """
-    )
-    return conn
 
 
 def save_favorite(

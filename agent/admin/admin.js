@@ -97,7 +97,7 @@ async function renderOverview() {
       <div class="card">
         <div class="kpi-label">Usuários Cadastrados</div>
         <div class="kpi-value">${data.users_count}</div>
-        <div class="kpi-sub">users.json</div>
+        <div class="kpi-sub">SQLite · Cadastro ${data.allow_registration ? 'aberto' : 'fechado'}</div>
       </div>
       <div class="card">
         <div class="kpi-label">Cache Maps (Hit Rate)</div>
@@ -110,6 +110,9 @@ async function renderOverview() {
       <h3>Ações Rápidas do Servidor</h3>
       <p class="hint">O modo manutenção bloqueia novas mensagens de chat temporariamente. O reinício encerra o processo e o Docker Compose sobe novamente em ~2 segundos.</p>
       <div class="actions-row">
+        <button id="btn-toggle-reg" class="btn ${data.allow_registration ? 'btn-warning' : 'btn-primary'}" type="button">
+          ${data.allow_registration ? 'Desabilitar Cadastro de Contas' : 'Habilitar Cadastro de Contas'}
+        </button>
         <button id="btn-toggle-maint" class="btn btn-warning" type="button">
           ${data.maintenance ? 'Desativar Modo Manutenção' : 'Ativar Modo Manutenção'}
         </button>
@@ -117,6 +120,19 @@ async function renderOverview() {
       </div>
     </div>
   `;
+
+  $('#btn-toggle-reg').onclick = async () => {
+    try {
+      await api('registration', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: !data.allow_registration }),
+      });
+      showToast(`Cadastro público de contas ${!data.allow_registration ? 'habilitado' : 'desabilitado'}.`);
+      await renderOverview();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  };
 
   $('#btn-toggle-maint').onclick = async () => {
     try {
@@ -264,6 +280,18 @@ async function renderUsers() {
 
   $('#tab-users').innerHTML = `
     <div class="card" style="margin-bottom:1.25rem;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+        <div>
+          <h3 style="margin:0 0 0.25rem 0;">Cadastro Público de Contas (<code>POST /register</code>)</h3>
+          <p class="hint" style="margin:0;">Status atual: <strong>${data.allow_registration ? 'Habilitado (aberto)' : 'Desabilitado (somente admin cria contas)'}</strong></p>
+        </div>
+        <button id="btn-users-toggle-reg" class="btn ${data.allow_registration ? 'btn-warning' : 'btn-primary'}" type="button">
+          ${data.allow_registration ? 'Desabilitar Cadastro' : 'Habilitar Cadastro'}
+        </button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:1.25rem;">
       <h3>Adicionar Usuário</h3>
       <form id="user-form" class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr));align-items:end;">
         <div class="field">
@@ -294,6 +322,19 @@ async function renderUsers() {
       </div>
     </div>
   `;
+
+  $('#btn-users-toggle-reg').onclick = async () => {
+    try {
+      await api('registration', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: !data.allow_registration }),
+      });
+      showToast(`Cadastro público de contas ${!data.allow_registration ? 'habilitado' : 'desabilitado'}.`);
+      await renderUsers();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  };
 
   $('#user-form').onsubmit = async (e) => {
     e.preventDefault();

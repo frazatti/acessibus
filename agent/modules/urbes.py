@@ -2,8 +2,8 @@ import json
 import os
 import re
 import time
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 URBES_URL = "https://www.urbes.com.br/consulta-horarios"
@@ -133,14 +133,64 @@ def _parse_schedule_html(html: str) -> Dict[str, Dict[str, List[str]]]:
     return parsed
 
 
-def _get_current_day_key(now: Optional[datetime] = None) -> str:
+FIXED_HOLIDAYS_SOROCABA: Dict[Tuple[int, int], str] = {
+    (1, 1): "Confraternização Universal (Ano Novo)",
+    (4, 21): "Tiradentes",
+    (5, 1): "Dia do Trabalho",
+    (7, 9): "Revolução Constitucionalista (SP)",
+    (8, 15): "Aniversário de Sorocaba (Feriado Municipal)",
+    (9, 7): "Independência do Brasil",
+    (10, 12): "Nossa Senhora Aparecida",
+    (11, 2): "Finados",
+    (11, 15): "Proclamação da República",
+    (11, 20): "Dia da Consciência Negra",
+    (12, 25): "Natal",
+}
+
+
+def _easter_date(year: int) -> date:
+    """Calcula a data da Páscoa pelo algoritmo gregoriano de Meeus/Jones/Butcher."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def get_holiday_name(d: date) -> Optional[str]:
+    """Retorna o nome do feriado nacional, estadual (SP) ou municipal (Sorocaba), ou None."""
+    fixed = FIXED_HOLIDAYS_SOROCABA.get((d.month, d.day))
+    if fixed:
+        return fixed
+    easter = _easter_date(d.year)
+    if d == easter - timedelta(days=2):
+        return "Sexta-feira Santa"
+    if d == easter + timedelta(days=60):
+        return "Corpus Christi"
+    return None
+
+
+def _get_current_day_key(now: Optional[datetime] = None) -> Tuple[str, Optional[str]]:
     dt = now or datetime.now()
+    holiday = get_holiday_name(dt.date())
+    if holiday:
+        return "domingo", holiday
     wd = dt.weekday()  # 0=seg .. 5=sab, 6=dom
     if wd == 5:
-        return "sabado"
+        return "sabado", None
     if wd == 6:
-        return "domingo"
-    return "dias_uteis"
+        return "domingo", None
+    return "dias_uteis", None
 
 
 def _filter_upcoming(times: List[str], ref_hhmm: str, limit: int = 4) -> List[str]:
@@ -208,7 +258,7 @@ def get_urbes_line_schedule(linha: str, now: Optional[datetime] = None) -> Optio
                 return None
 
     dt = now or datetime.now()
-    day_key = _get_current_day_key(dt)
+    day_key, holiday_name = _get_current_day_key(dt)
     ref_hhmm = dt.strftime("%H:%M")
     day_table = table.get(day_key) or {}
 
@@ -217,7 +267,7 @@ def get_urbes_line_schedule(linha: str, now: Optional[datetime] = None) -> Optio
         for origem, horarios in day_table.items()
     }
 
-    return {
+    res: Dict[str, Any] = {
         "fonte": f"urbes ({source})",
         "linha": line_meta["codigo"],
         "nome_linha": line_meta["nome"],
@@ -226,6 +276,9 @@ def get_urbes_line_schedule(linha: str, now: Optional[datetime] = None) -> Optio
         "proximas_saidas": proximas,
         "total_horarios_dia": {k: len(v) for k, v in day_table.items()},
     }
+    if holiday_name:
+        res["feriado"] = holiday_name
+    return res
 
 
 def _clean_html_text(fragment: str) -> str:

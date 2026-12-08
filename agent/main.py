@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, Request, HTTPException
 from fastapi.responses import FileResponse, RedirectResponse
 import uvicorn
@@ -13,11 +14,15 @@ from modules.admin import (
     get_managed_env_view,
     save_runtime_env,
     is_maintenance_mode,
+    is_registration_enabled,
     get_alert_distances,
     list_users,
     add_user,
+    register_public_user,
+    verify_user_credentials,
     delete_user,
 )
+from modules.db import count_persisted_sessions_db, create_auth_token, init_db
 from models import ChatRequest
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
@@ -25,20 +30,29 @@ from slowapi.errors import RateLimitExceeded
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional, Union
-import hashlib
-import json
 import os
 import math
-import logging
 import time
 
 START_TIME = time.time()
 install_log_capture()
-record_app_log("INFO", "startup", "Backend AcessiBus iniciado.")
+init_db()
+record_app_log("INFO", "startup", "Backend AcessiBus iniciado (SQLite WAL ativo).")
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    yield
+    try:
+        from acessibus.agent import aclose_http_client
+        await aclose_http_client()
+    except Exception:
+        pass
+
 
 # Define que o limitador de requisições rastreará o IP dos usuários
 limiter = Limiter(key_func=get_remote_address)
-app = FastAPI()
+app = FastAPI(lifespan=_lifespan)
 
 _raw_origins = os.getenv(
     "ALLOWED_ORIGINS",
@@ -102,21 +116,15 @@ async def admin_overview(request: Request):
     require_admin(request)
     from modules.runner import active_audio_sessions, active_sessions
     from modules.maps_cache import get_cache_stats
-    sessions_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sessions")
-    persisted = 0
-    if os.path.isdir(sessions_dir):
-        persisted = sum(
-            1 for f in os.listdir(sessions_dir)
-            if f.endswith(".json") and f not in ("runtime_env.json", "urbes_cache.json", "maps_place_cache.json")
-        )
 
     return {
         "ok": True,
         "uptime_sec": int(time.time() - START_TIME),
         "maintenance": is_maintenance_mode(),
+        "allow_registration": is_registration_enabled(),
         "active_audio_sessions": len(active_audio_sessions),
         "active_sessions": len(active_sessions),
-        "persisted_sessions": persisted,
+        "persisted_sessions": count_persisted_sessions_db(),
         "users_count": len(list_users()),
         "text_model": os.getenv("TEXT_MODEL", "gemini-2.5-flash"),
         "audio_model": os.getenv("AUDIO_MODEL", "gemini-3.1-flash-live-preview"),
@@ -179,7 +187,7 @@ async def admin_inject_session(request: Request, session_id: str, payload: Admin
 @app.get("/admin/users")
 async def admin_get_users(request: Request):
     require_admin(request)
-    return {"users": list_users()}
+    return {"users": list_users(), "allow_registration": is_registration_enabled()}
 
 
 class CreateUserRequest(BaseModel):
@@ -216,6 +224,14 @@ async def admin_maintenance(request: Request, payload: MaintenanceRequest):
     save_runtime_env({"MAINTENANCE_MODE": "true" if payload.enabled else "false"})
     record_audit("maintenance", "on" if payload.enabled else "off", ip)
     return {"ok": True, "maintenance": is_maintenance_mode()}
+
+
+@app.post("/admin/registration")
+async def admin_registration(request: Request, payload: MaintenanceRequest):
+    ip = require_admin(request)
+    save_runtime_env({"ALLOW_REGISTRATION": "true" if payload.enabled else "false"})
+    record_audit("allow-registration", "on" if payload.enabled else "off", ip)
+    return {"ok": True, "allow_registration": is_registration_enabled()}
 
 
 @app.post("/admin/restart")
@@ -312,34 +328,58 @@ class LoginRequest(BaseModel):
     username: str
     password: str
 
+
+class RegisterRequest(BaseModel):
+    username: str
+    name: str
+    password: str
+
+
+@app.get("/auth/config")
+async def auth_config():
+    return {"allow_registration": is_registration_enabled()}
+
+
+@app.post("/register")
+@limiter.limit("5/minute")
+async def register(request: Request, payload: RegisterRequest):
+    if not is_registration_enabled():
+        raise HTTPException(
+            status_code=403,
+            detail="O cadastro de novas contas está desabilitado no momento pelo administrador.",
+        )
+
+    user = register_public_user(payload.username, payload.name, payload.password)
+    ip = request.client.host if request.client else "unknown"
+    record_audit("public-register", user["username"], ip)
+    record_app_log("INFO", "auth", f"Nova conta cadastrada: {user['username']}")
+
+    token = create_auth_token(user["username"], user["name"])
+    return {
+        "status": "success",
+        "token": token,
+        "user": {
+            "name": user["name"],
+            "username": user["username"],
+        },
+    }
+
+
 @app.post("/login")
-async def login(payload: LoginRequest):
-    # Simula autenticação segura
-    users_path = os.path.join(os.path.dirname(__file__), "users.json")
-    
-    if not os.path.exists(users_path):
-        raise HTTPException(status_code=500, detail="Base de usuários não encontrada.")
-    
-    with open(users_path, "r") as f:
-        data = json.load(f)
-        users = data.get("users", [])
-    
-    # Gera hash da senha enviada
-    password_hash = hashlib.sha256(payload.password.encode()).hexdigest()
-    
-    user = next((u for u in users if u["username"] == payload.username and u["password_hash"] == password_hash), None)
-    
+@limiter.limit("10/minute")
+async def login(request: Request, payload: LoginRequest):
+    user = verify_user_credentials(payload.username, payload.password)
     if user:
+        token = create_auth_token(user["username"], user["name"])
         return {
             "status": "success",
-            "token": "mock-jwt-token-12345", # Token fictício para a demo
+            "token": token,
             "user": {
                 "name": user["name"],
-                "username": user["username"]
-            }
+                "username": user["username"],
+            },
         }
-    else:
-        raise HTTPException(status_code=401, detail="Credenciais inválidas.")
+    raise HTTPException(status_code=401, detail="Credenciais inválidas.")
 
 def haversine(lat1, lon1, lat2, lon2):
     R = 6371000  # Raio da Terra em metros
