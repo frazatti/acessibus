@@ -31,63 +31,20 @@ import time
 
 START_TIME = time.time()
 
-# ============================================================================
-# Monkey Patch da biblioteca google-adk
-# ============================================================================
-# Isso garante que a injeção de Mock GPS (textos curtos) funcione sem precisarmos
-# alterar a biblioteca instalada no site-packages.
-try:
-    print("Tentando aplicar monkey patch em GeminiLlmConnection...", flush=True)
-    from google.adk.models.gemini_llm_connection import GeminiLlmConnection
-    from google.genai import types
-    
-    _original_send_content = GeminiLlmConnection.send_content
-
-    async def _patched_send_content(self, content: types.Content):
-        assert content.parts
-        if not content.parts[0].function_response:
-            # Desvio estratégico para Mock GPS e textos curtos em Live stream
-            if len(content.parts) == 1 and content.parts[0].text:
-                print("MonkeyPatch: Enviando texto curto via send_realtime_input", flush=True)
-                await self._gemini_session.send_realtime_input(text=content.parts[0].text)
-                return
-        
-        # Fluxo normal para outras situações
-        await _original_send_content(self, content)
-
-    GeminiLlmConnection.send_content = _patched_send_content
-    print("Monkey patch aplicado com sucesso em GeminiLlmConnection.send_content", flush=True)
-
-    _original_send_realtime = GeminiLlmConnection.send_realtime
-
-    async def _patched_send_realtime(self, input):
-        if isinstance(input, types.Blob):
-            mime = getattr(input, "mime_type", "") or ""
-            if mime.startswith("audio/"):
-                print("MonkeyPatch: Enviando audio via parameter 'audio'", flush=True)
-                await self._gemini_session.send_realtime_input(audio=input)
-                return
-            elif mime.startswith("video/"):
-                print("MonkeyPatch: Enviando video via parameter 'video'", flush=True)
-                await self._gemini_session.send_realtime_input(video=input)
-                return
-        await _original_send_realtime(self, input)
-
-    GeminiLlmConnection.send_realtime = _patched_send_realtime
-    print("Monkey patch aplicado com sucesso em GeminiLlmConnection.send_realtime", flush=True)
-except Exception as e:
-    print(f"ERRO CRÍTICO AO APLICAR MONKEY PATCH: {e}", flush=True)
-    raise e
-# ============================================================================
-
 # Define que o limitador de requisições rastreará o IP dos usuários
 limiter = Limiter(key_func=get_remote_address)
 app = FastAPI()
 
+_raw_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    "https://acessibus.org,http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000",
+).strip()
+_allowed_origins = ["*"] if _raw_origins == "*" else [o.strip() for o in _raw_origins.split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_allowed_origins,
+    allow_credentials=_allowed_origins != ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -335,6 +292,7 @@ class PositionRequest(BaseModel):
     lat: float
     lng: float
     heading: Optional[float] = None
+    gpsHeading: Optional[float] = None
     targetLat: Optional[float] = None
     targetLng: Optional[float] = None
 
@@ -351,12 +309,17 @@ async def update_position(payload: PositionRequest):
 
     # 1. Busca destino e estado na sessão de áudio ativa em memória
     try:
-        from modules.runner import active_sessions
+        from modules.runner import active_sessions, record_user_telemetry
         active_session = active_sessions.get(payload.sessionID)
         if active_session and active_session.state is not None:
             active_state = active_session.state
-            active_state["user_lat"] = payload.lat
-            active_state["user_lng"] = payload.lng
+            record_user_telemetry(
+                active_state,
+                payload.lat,
+                payload.lng,
+                heading=payload.heading,
+                gps_heading=payload.gpsHeading,
+            )
             if "target_lat" in active_state and "target_lng" in active_state:
                 target_lat = active_state["target_lat"]
                 target_lng = active_state["target_lng"]

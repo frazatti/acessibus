@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from dotenv import load_dotenv, find_dotenv
 import math
 import os
+import time
 
 # find_dotenv() busca o arquivo .env navegando para as pastas pais até a raiz
 load_dotenv(find_dotenv())
@@ -262,6 +263,239 @@ def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
         return None
 
 
+def _bearing_deg(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lng2 - lng1)
+    x = math.sin(dl) * math.cos(p2)
+    y = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(x, y)) + 360.0) % 360.0
+
+
+def _relative_direction_pt(delta_deg: float) -> str:
+    """Converte ângulo relativo (-180..+180) em orientação falada natural."""
+    if abs(delta_deg) <= 25:
+        return "bem à sua frente"
+    if 25 < delta_deg <= 70:
+        return "levemente à sua direita"
+    if 70 < delta_deg <= 125:
+        return "à sua direita"
+    if -70 <= delta_deg < -25:
+        return "levemente à sua esquerda"
+    if -125 <= delta_deg < -70:
+        return "à sua esquerda"
+    return "atrás de você (dê meia-volta)"
+
+
+def _compute_route_distance_eta(
+    lat1: float, lng1: float, lat2: float, lng2: float, travel_mode: str = "DRIVE"
+) -> Optional[dict]:
+    """Calcula distância real pelo trajeto das ruas e tempo estimado (com trânsito ao vivo em DRIVE) via Routes API v2."""
+    try:
+        body: dict = {
+            "origin": {"location": {"latLng": {"latitude": float(lat1), "longitude": float(lng1)}}},
+            "destination": {"location": {"latLng": {"latitude": float(lat2), "longitude": float(lng2)}}},
+            "travelMode": travel_mode,
+            "languageCode": "pt-BR",
+            "units": "METRIC",
+        }
+        if travel_mode == "DRIVE":
+            body["routingPreference"] = "TRAFFIC_AWARE"
+
+        resp = requests.post(
+            "https://routes.googleapis.com/directions/v2:computeRoutes",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": API_MAPS,
+                "X-Goog-FieldMask": "routes.distanceMeters,routes.duration,routes.localizedValues",
+            },
+            json=body,
+            timeout=8,
+        )
+        if resp.status_code == 200:
+            routes = resp.json().get("routes") or []
+            if routes:
+                r0 = routes[0]
+                loc = r0.get("localizedValues") or {}
+                raw_dur = r0.get("duration", "")
+                dur_sec = None
+                if isinstance(raw_dur, str) and raw_dur.endswith("s"):
+                    try:
+                        dur_sec = int(float(raw_dur[:-1]))
+                    except ValueError:
+                        dur_sec = None
+                return {
+                    "distancia_metros": r0.get("distanceMeters"),
+                    "distancia_texto": (loc.get("distance") or {}).get("text"),
+                    "tempo_estimado": (loc.get("duration") or {}).get("text"),
+                    "duracao_segundos": dur_sec,
+                }
+    except Exception as e:
+        print(f"[Routes Distance] erro ({travel_mode}): {e}", flush=True)
+    return None
+
+
+def consultarItinerarioUrbes(linha: str, filtro_rua: Optional[str] = None) -> dict:
+    """Consulta terminal, plataforma, ponto de embarque e ruas do itinerário oficial da Urbes (Sorocaba)."""
+    from modules.urbes import get_urbes_itinerary
+    info = get_urbes_itinerary(linha)
+    if not info:
+        return {
+            "encontrada": False,
+            "erro": f"Não encontrei o itinerário da linha '{linha}' na Urbes (Sorocaba).",
+        }
+
+    resultado = {
+        "encontrada": True,
+        "fonte": info["fonte"],
+        "linha": info["linha"],
+        "nome_linha": info["nome_linha"],
+        "terminal": info.get("terminal", ""),
+        "plataforma": info.get("plataforma", ""),
+        "ponto": info.get("ponto", ""),
+        "empresa": info.get("empresa", ""),
+    }
+
+    if filtro_rua and filtro_rua.strip():
+        q = filtro_rua.strip().lower()
+        match_ida = [r for r in info.get("ruas_ida", []) if q in r.lower()]
+        match_volta = [r for r in info.get("ruas_volta", []) if q in r.lower()]
+        resultado["passa_no_local"] = bool(match_ida or match_volta)
+        resultado["trechos_ida"] = match_ida[:5]
+        resultado["trechos_volta"] = match_volta[:5]
+    else:
+        resultado["sentido_ida"] = info.get("sentido_ida", "")
+        resultado["principais_vias_ida"] = info.get("ruas_ida", [])[:12]
+        resultado["sentido_volta"] = info.get("sentido_volta", "")
+        resultado["principais_vias_volta"] = info.get("ruas_volta", [])[:12]
+
+    return resultado
+
+
+def orientarDirecaoPonto(tool_context=None) -> dict:
+    """Informa para qual lado o usuário deve virar (frente, direita, esquerda, atrás) para ir até o ponto de embarque, priorizando trajetória real de movimento sobre a bússola."""
+    if not tool_context or not hasattr(tool_context, "state"):
+        return {"disponivel": False, "erro": "Sessão sem dados de GPS."}
+
+    st = tool_context.state
+    u_lat = st.get("user_lat")
+    u_lng = st.get("user_lng")
+    if u_lat is None or u_lng is None or (u_lat == 0 and u_lng == 0):
+        return {"disponivel": False, "erro": "Localização GPS do usuário ainda não disponível."}
+
+    dest_lat = st.get("boarding_lat") or st.get("target_lat")
+    dest_lng = st.get("boarding_lng") or st.get("target_lng")
+    dest_nome = st.get("boarding_stop_name") or st.get("target_stop_name") or "ponto de ônibus"
+    if dest_lat is None or dest_lng is None:
+        return {"disponivel": False, "erro": "Nenhum ponto de embarque definido ainda. Calcule uma rota primeiro."}
+
+    alvo_bearing = _bearing_deg(float(u_lat), float(u_lng), float(dest_lat), float(dest_lng))
+    dist_reta = int(_haversine_m(float(u_lat), float(u_lng), float(dest_lat), float(dest_lng)))
+    walk_info = _compute_route_distance_eta(float(u_lat), float(u_lng), float(dest_lat), float(dest_lng), travel_mode="WALK")
+
+    now = time.time()
+    mov_bearing = st.get("movement_bearing")
+    mov_ts = float(st.get("movement_ts") or 0)
+    compass = st.get("user_heading")
+
+    # Prioriza trajetória real se o usuário se deslocou nos últimos 45s (imune a interferência magnética)
+    fonte_orientacao = None
+    ref_heading = None
+    observacao = None
+
+    if mov_bearing is not None and (now - mov_ts) <= 45.0:
+        ref_heading = float(mov_bearing)
+        fonte_orientacao = "trajetoria_movimento"
+        if compass is not None:
+            diff_sensors = abs(((float(compass) - ref_heading + 180.0) % 360.0) - 180.0)
+            if diff_sensors > 45.0:
+                observacao = "A bússola do celular apresentou desvio, então a orientação foi confirmada pela sua trajetória real de caminhada."
+    elif compass is not None:
+        ref_heading = float(compass)
+        fonte_orientacao = "bussola_celular"
+        observacao = "Orientação baseada na bússola (parado). Se quiser maior precisão, dê alguns passos para confirmar pela trajetória."
+
+    res = {
+        "disponivel": True,
+        "ponto_alvo": dest_nome,
+        "distancia_caminhada": walk_info["distancia_texto"] if walk_info and walk_info.get("distancia_texto") else f"{dist_reta} metros",
+        "tempo_caminhada": walk_info["tempo_estimado"] if walk_info and walk_info.get("tempo_estimado") else None,
+    }
+
+    if ref_heading is not None:
+        delta = ((alvo_bearing - ref_heading + 180.0) % 360.0) - 180.0
+        res["direcao_relativa"] = _relative_direction_pt(delta)
+        res["angulo_ajuste_graus"] = int(round(delta))
+        res["fonte_orientacao"] = fonte_orientacao
+        if observacao:
+            res["observacao"] = observacao
+    else:
+        res["direcao_relativa"] = "indisponivel"
+        res["observacao"] = "Bússola indisponível e ainda sem deslocamento suficiente. Caminhe alguns metros para detectar sua direção."
+
+    return res
+
+
+def statusViagem(tool_context=None) -> dict:
+    """Informa onde o usuário está agora e a distância real pelo trajeto das ruas (não linha reta) e tempo estimado até o ponto de descida."""
+    if not tool_context or not hasattr(tool_context, "state"):
+        return {"disponivel": False, "erro": "Sessão sem dados de viagem."}
+
+    st = tool_context.state
+    u_lat = st.get("user_lat")
+    u_lng = st.get("user_lng")
+    if u_lat is None or u_lng is None or (u_lat == 0 and u_lng == 0):
+        return {"disponivel": False, "erro": "Localização GPS atual indisponível."}
+
+    t_lat = st.get("target_lat")
+    t_lng = st.get("target_lng")
+    t_nome = st.get("target_stop_name") or "ponto de descida"
+
+    endereco_atual = None
+    try:
+        rev = gmaps.reverse_geocode((u_lat, u_lng), language="pt-BR", result_type=["street_address", "route"])
+        if not rev:
+            rev = gmaps.reverse_geocode((u_lat, u_lng), language="pt-BR")
+        if rev:
+            endereco_atual = rev[0].get("formatted_address")
+    except Exception:
+        pass
+
+    if t_lat is None or t_lng is None:
+        return {
+            "disponivel": True,
+            "viagem_ativa": False,
+            "local_atual": endereco_atual or f"{u_lat},{u_lng}",
+            "mensagem": "Nenhum destino de viagem definido ainda.",
+        }
+
+    # Distância real pelo trajeto das ruas com trânsito ao vivo via Routes API v2
+    route_info = _compute_route_distance_eta(float(u_lat), float(u_lng), float(t_lat), float(t_lng), travel_mode="DRIVE")
+    dist_reta = int(_haversine_m(float(u_lat), float(u_lng), float(t_lat), float(t_lng)))
+    dist_m = route_info["distancia_metros"] if route_info and route_info.get("distancia_metros") is not None else dist_reta
+
+    # Estima tempo de ônibus considerando paradas intermediárias (~1.3x sobre trânsito real quando > 500m)
+    tempo_onibus = None
+    if route_info and route_info.get("duracao_segundos") is not None:
+        fator = 1.3 if dist_m > 500 else 1.0
+        mins = max(1, int(round((route_info["duracao_segundos"] * fator) / 60.0)))
+        tempo_onibus = f"cerca de {mins} minuto" if mins == 1 else f"cerca de {mins} minutos"
+
+    resp_status = {
+        "disponivel": True,
+        "viagem_ativa": True,
+        "local_atual": endereco_atual or f"{u_lat},{u_lng}",
+        "ponto_descida": t_nome,
+        "distancia_trajeto": route_info["distancia_texto"] if route_info and route_info.get("distancia_texto") else f"{dist_reta} metros",
+        "distancia_metros_trajeto": dist_m,
+        "tempo_estimado_onibus": tempo_onibus or (route_info["tempo_estimado"] if route_info else None),
+        "tempo_transito_direto": route_info["tempo_estimado"] if route_info else None,
+        "calculo": "trajeto_real_com_transito" if route_info else "linha_reta_fallback",
+    }
+    if st.get("target_arrival_time"):
+        resp_status["horario_previsto_chegada"] = st["target_arrival_time"]
+    return resp_status
+
+
 def consultarHorariosUrbes(linha: str) -> dict:
     """Consulta a tabela oficial de horários da Urbes (Sorocaba) para uma linha específica (com cache de 24h)."""
     from modules.urbes import get_urbes_line_schedule
@@ -344,6 +578,10 @@ def buscarHorarios(
                 target_lat = end_latlng.get("latitude")
                 target_lng = end_latlng.get("longitude")
                 stop_name = "destino"
+                target_arrival_time = None
+                boarding_lat = None
+                boarding_lng = None
+                boarding_stop_name = None
 
                 passos = []
                 for step in leg.get("steps") or []:
@@ -359,6 +597,10 @@ def buscarHorarios(
                         dep_ref = None
                         if dep_latlng.get("latitude") is not None:
                             dep_ref = _buscar_referencia_proxima(dep_latlng["latitude"], dep_latlng["longitude"], raio_geral=60.0, raio_terminal=150.0, nome_atual=dep_stop)
+                            if boarding_lat is None:
+                                boarding_lat = dep_latlng["latitude"]
+                                boarding_lng = dep_latlng["longitude"]
+                                boarding_stop_name = dep_ref or dep_stop
 
                         arr_stop_obj = sd.get("arrivalStop") or {}
                         arr_stop = arr_stop_obj.get("name", "")
@@ -377,6 +619,8 @@ def buscarHorarios(
                         td_loc = td.get("localizedValues") or {}
                         dep_time = ((td_loc.get("departureTime") or {}).get("time") or {}).get("text", "")
                         arr_time = ((td_loc.get("arrivalTime") or {}).get("time") or {}).get("text", "")
+                        if arr_time and target_arrival_time is None:
+                            target_arrival_time = arr_time
                         passo_onibus = {
                             "modo": "ONIBUS",
                             "linha": line_name,
@@ -393,15 +637,23 @@ def buscarHorarios(
                         if arr_ref and arr_ref.lower() not in arr_stop.lower():
                             passo_onibus["referencia_desembarque"] = arr_ref
 
-                        # Cruza automaticamente com a tabela oficial da Urbes (cache 24h)
+                        # Cruza automaticamente com a tabela oficial e plataforma da Urbes (cache)
                         if line_name:
-                            from modules.urbes import get_urbes_line_schedule
+                            from modules.urbes import get_urbes_line_schedule, get_urbes_itinerary
                             urbes_info = get_urbes_line_schedule(line_name)
                             if urbes_info:
                                 passo_onibus["horarios_oficiais_urbes"] = {
                                     "tipo_dia": urbes_info["tipo_dia"],
                                     "proximas_saidas": urbes_info["proximas_saidas"],
                                 }
+                            itin_info = get_urbes_itinerary(line_name)
+                            if itin_info:
+                                plat = (itin_info.get("plataforma") or "").strip()
+                                ponto = (itin_info.get("ponto") or "").strip()
+                                if plat and plat != "-":
+                                    passo_onibus["plataforma_urbes"] = plat
+                                if ponto and ponto != "-":
+                                    passo_onibus["ponto_urbes"] = ponto
                         passos.append(passo_onibus)
                     else:
                         instr = (step.get("navigationInstruction") or {}).get("instructions", "")
@@ -417,6 +669,12 @@ def buscarHorarios(
                     tool_context.state["target_lng"] = target_lng
                     tool_context.state["target_stop_name"] = stop_name
                     tool_context.state["alert_stage"] = 0
+                    if target_arrival_time:
+                        tool_context.state["target_arrival_time"] = target_arrival_time
+                    if boarding_lat is not None and boarding_lng is not None:
+                        tool_context.state["boarding_lat"] = boarding_lat
+                        tool_context.state["boarding_lng"] = boarding_lng
+                        tool_context.state["boarding_stop_name"] = boarding_stop_name or "ponto de embarque"
                     print(
                         f"[Routes API v2] Desembarque salvo: '{stop_name}' ({target_lat}, {target_lng})",
                         flush=True,
@@ -498,8 +756,11 @@ acessiBusTextAgent = Agent(
     **Regras de Comunicação (MUITO IMPORTANTE):**
     - Seja EXTREMAMENTE breve, direto e use linguagem do dia a dia.
     - Sempre que a rota trouxer `referencia_embarque` ou `referencia_desembarque` (ex: um terminal, praça ou local conhecido), cite esse ponto de referência junto com o endereço para facilitar a orientação.
-    - Sempre que a rota trouxer `horarios_oficiais_urbes`, cruze com o horário do Maps; se houver diferença, informe o horário oficial de saída da Urbes para o usuário não perder o ônibus.
+    - Sempre que a rota trouxer `horarios_oficiais_urbes`, cruze com o horário do Maps; se houver diferença, informe o horário oficial de saída da Urbes para o usuário não perder o ônibus. Se houver `plataforma_urbes` ou `ponto_urbes`, informe também (ex: Plataforma P.1, Ponto C).
     - Se o usuário perguntar apenas o horário de uma linha de Sorocaba (ex: "que horas sai o 52?"), use diretamente `consultarHorariosUrbes`.
+    - Se o usuário perguntar por quais ruas/bairros uma linha passa ou qual plataforma/ponto no terminal, use `consultarItinerarioUrbes`.
+    - Se o usuário perguntar "falta muito para descer?" ou "onde estou?", use `statusViagem`.
+    - Se o usuário perguntar "para que lado fica o ponto?", use `orientarDirecaoPonto`.
     - Dê as instruções em formato de Markdown usando **negrito** para destacar os nomes dos locais e ônibus.
     - Formate em bullet points curtos para facilitar a leitura.
 
@@ -514,7 +775,15 @@ acessiBusTextAgent = Agent(
     3. Use `buscarHorarios` com `coordenadas_origem` (ou `place_id` de origem) e o `place_id` de destino.
     4. Retorne apenas o passo-a-passo. NUNCA cite os dados brutos da API, place IDs, coordenadas nem explique as ferramentas usadas.
     """,
-    tools=[obterLocalizacaoAtual, buscarHorarios, buscarPlaceId, consultarHorariosUrbes]
+    tools=[
+        obterLocalizacaoAtual,
+        buscarHorarios,
+        buscarPlaceId,
+        consultarHorariosUrbes,
+        consultarItinerarioUrbes,
+        orientarDirecaoPonto,
+        statusViagem,
+    ]
 )
 
 acessiBusAudioAgent = Agent(
@@ -547,9 +816,18 @@ acessiBusAudioAgent = Agent(
     - NUNCA descreva seu processo mental ou cite nomes de ferramentas que está chamando em plano de fundo.
     - Seja literal, simples e direto: "O ônibus vai passar às 14 horas e 10 minutos. Ande até o ponto da Praça e pegue a linha Bairro."
     - Sempre que a rota informar `referencia_embarque` ou `referencia_desembarque` (como um terminal ou local conhecido), fale esse ponto de referência junto com a rua, pois facilita muito para o passageiro se localizar.
-    - Sempre que a rota trouxer `horarios_oficiais_urbes`, verifique se bate com o horário do Maps; se divergir, avise o passageiro com o horário oficial de saída da Urbes. Se ele perguntar apenas o horário de uma linha de Sorocaba, use `consultarHorariosUrbes`.
+    - Sempre que a rota trouxer `horarios_oficiais_urbes`, verifique se bate com o horário do Maps; se divergir, avise o passageiro com o horário oficial de saída da Urbes. Se houver `plataforma_urbes` ou `ponto_urbes`, diga a plataforma e o ponto no terminal.
+    - Use `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, e `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto.
     """,
-    tools=[obterLocalizacaoAtual, buscarHorarios, buscarPlaceId, consultarHorariosUrbes]
+    tools=[
+        obterLocalizacaoAtual,
+        buscarHorarios,
+        buscarPlaceId,
+        consultarHorariosUrbes,
+        consultarItinerarioUrbes,
+        orientarDirecaoPonto,
+        statusViagem,
+    ]
 )
 
 

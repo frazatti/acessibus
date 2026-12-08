@@ -35,6 +35,8 @@ jobs:
       - run: npm ci
       - name: Lint (ESLint)
         run: npm run lint
+      - name: Check version consistency
+        run: npm run version:check
       - name: Typecheck & Production Build
         run: npm run build
 

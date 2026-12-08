@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 import requests
 
 URBES_URL = "https://www.urbes.com.br/consulta-horarios"
+URBES_ITINERARIO_URL = "https://www.urbes.com.br/views/tools/itinerarios.php"
 USER_AGENT = "AcessiBus-Uniso/1.0 (Projeto de Extensao Acessibilidade)"
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -15,6 +16,7 @@ CACHE_PATH = os.path.join(SESSIONS_DIR, "urbes_cache.json")
 
 LINES_INDEX_TTL_SEC = 7 * 24 * 3600  # 7 dias para índice de linhas
 SCHEDULE_TTL_SEC = 24 * 3600         # 24 horas para tabela de horários de cada linha
+ITINERARY_TTL_SEC = 7 * 24 * 3600    # 7 dias para itinerário / plataforma / ponto
 
 DAY_KEYS = ["dias_uteis", "sabado", "domingo", "especiais"]
 
@@ -30,7 +32,7 @@ def _normalize_line_code(code: str) -> str:
 
 def _load_cache() -> Dict[str, Any]:
     if not os.path.exists(CACHE_PATH):
-        return {"lines_index": {}, "lines_index_ts": 0, "schedules": {}}
+        return {"lines_index": {}, "lines_index_ts": 0, "schedules": {}, "itineraries": {}}
     try:
         with open(CACHE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -38,10 +40,11 @@ def _load_cache() -> Dict[str, Any]:
             data.setdefault("lines_index", {})
             data.setdefault("lines_index_ts", 0)
             data.setdefault("schedules", {})
+            data.setdefault("itineraries", {})
             return data
     except Exception:
         pass
-    return {"lines_index": {}, "lines_index_ts": 0, "schedules": {}}
+    return {"lines_index": {}, "lines_index_ts": 0, "schedules": {}, "itineraries": {}}
 
 
 def _save_cache(data: Dict[str, Any]) -> None:
@@ -207,4 +210,107 @@ def get_urbes_line_schedule(linha: str, now: Optional[datetime] = None) -> Optio
         "hora_referencia": ref_hhmm,
         "proximas_saidas": proximas,
         "total_horarios_dia": {k: len(v) for k, v in day_table.items()},
+    }
+
+
+def _clean_html_text(fragment: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", fragment)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _parse_itinerary_html(html: str) -> Dict[str, Any]:
+    """Extrai terminal, plataforma, ponto, empresa e listas de ruas (ida e volta) de itinerarios.php."""
+    meta: Dict[str, str] = {}
+    tables = re.findall(r"<table[^>]*>(.*?)</table>", html, re.S | re.I)
+
+    if tables:
+        # Tabela 1: metadados (Terminal, Plataforma, Ponto, Empresa)
+        cells = [_clean_html_text(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", tables[0], re.S | re.I)]
+        for i in range(0, len(cells) - 1, 2):
+            key = cells[i].rstrip(":").strip().lower()
+            val = cells[i + 1].strip()
+            if key in ("terminal", "plataforma", "ponto", "empresa", "atendimento") and val:
+                meta[key] = val
+
+    ida: List[str] = []
+    volta: List[str] = []
+    header_ida = "Sentido Ida"
+    header_volta = "Sentido Volta"
+
+    if len(tables) >= 2:
+        rows = re.findall(r"<tr[^>]*>(.*?)</tr>", tables[1], re.S | re.I)
+        for idx, row_html in enumerate(rows):
+            tds = [_clean_html_text(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", row_html, re.S | re.I)]
+            if len(tds) < 2:
+                continue
+            if idx == 0:
+                header_ida = tds[0] or header_ida
+                header_volta = tds[1] or header_volta
+                continue
+            if tds[0]:
+                ida.append(tds[0])
+            if tds[1]:
+                volta.append(tds[1])
+
+    return {
+        "terminal": meta.get("terminal", ""),
+        "plataforma": meta.get("plataforma", ""),
+        "ponto": meta.get("ponto", ""),
+        "empresa": meta.get("empresa", ""),
+        "sentido_ida": header_ida,
+        "ruas_ida": ida,
+        "sentido_volta": header_volta,
+        "ruas_volta": volta,
+    }
+
+
+def get_urbes_itinerary(linha: str) -> Optional[Dict[str, Any]]:
+    """Retorna terminal, plataforma, ponto e itinerário completo (ida/volta) da Urbes com cache de 7 dias."""
+    norm = _normalize_line_code(linha)
+    if not norm:
+        return None
+
+    cache = _load_cache()
+    index = _fetch_lines_index(cache)
+    line_meta = index.get(norm)
+    if not line_meta:
+        return None
+
+    line_value = line_meta["value"]
+    itineraries = cache.get("itineraries", {})
+    cached = itineraries.get(line_value)
+    ts_now = time.time()
+
+    if cached and (ts_now - cached.get("ts", 0)) < ITINERARY_TTL_SEC:
+        data = cached["data"]
+        source = "cache"
+    else:
+        try:
+            resp = requests.get(
+                URBES_ITINERARIO_URL,
+                params={"linha": line_value},
+                timeout=10,
+                headers={"User-Agent": USER_AGENT, "X-Requested-With": "XMLHttpRequest"},
+            )
+            if resp.status_code != 200:
+                return None
+            data = _parse_itinerary_html(resp.text)
+            itineraries[line_value] = {"ts": ts_now, "nome": line_meta["nome"], "data": data}
+            cache["itineraries"] = itineraries
+            _save_cache(cache)
+            source = "urbes_live"
+            print(f"[Urbes] Itinerário/plataforma da linha {line_meta['codigo']} sincronizado e cacheado por 7d.", flush=True)
+        except Exception as e:
+            print(f"[Urbes] Erro ao buscar itinerário da linha {line_value}: {e}", flush=True)
+            if cached:
+                data = cached["data"]
+                source = "cache_stale"
+            else:
+                return None
+
+    return {
+        "fonte": f"urbes ({source})",
+        "linha": line_meta["codigo"],
+        "nome_linha": line_meta["nome"],
+        **data,
     }

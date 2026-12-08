@@ -12,12 +12,81 @@ from fastapi import WebSocket, WebSocketDisconnect
 from google.adk.agents.live_request_queue import LiveRequestQueue
 import asyncio
 import json
+import math
+import time
 
 active_audio_sessions = {}
 active_sessions = {}
 
 
 APP_NAME = "acessibus"
+
+
+def _dist_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    R = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * R * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def _bearing_deg(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lng2 - lng1)
+    x = math.sin(dl) * math.cos(p2)
+    y = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(x, y)) + 360.0) % 360.0
+
+
+def record_user_telemetry(
+    state: dict,
+    lat: float,
+    lng: float,
+    heading: Optional[float] = None,
+    gps_heading: Optional[float] = None,
+) -> None:
+    """Atualiza posição, bússola e trajetória recente (movement_bearing) no state da sessão."""
+    if state is None:
+        return
+    now = time.time()
+    state["user_lat"] = float(lat)
+    state["user_lng"] = float(lng)
+
+    if heading is not None:
+        try:
+            state["user_heading"] = float(heading) % 360.0
+            state["user_heading_ts"] = now
+        except (TypeError, ValueError):
+            pass
+
+    if gps_heading is not None:
+        try:
+            gh = float(gps_heading)
+            if not math.isnan(gh):
+                state["movement_bearing"] = gh % 360.0
+                state["movement_ts"] = now
+        except (TypeError, ValueError):
+            pass
+
+    trail = state.get("gps_trail")
+    if not isinstance(trail, list):
+        trail = []
+
+    if not trail:
+        trail.append({"lat": float(lat), "lng": float(lng), "ts": now})
+    else:
+        last = trail[-1]
+        moved = _dist_m(last["lat"], last["lng"], float(lat), float(lng))
+        # Registra novo ponto na trajetória quando o usuário se desloca >= 8 metros
+        if moved >= 8.0:
+            state["movement_bearing"] = _bearing_deg(last["lat"], last["lng"], float(lat), float(lng))
+            state["movement_ts"] = now
+            trail.append({"lat": float(lat), "lng": float(lng), "ts": now})
+            if len(trail) > 6:
+                trail = trail[-6:]
+
+    state["gps_trail"] = trail
 
 async def process_text_message(data: ChatRequest, isAudio: Optional[bool] = False):
     # Instância local para garantir isolamento entre requests
@@ -162,8 +231,13 @@ async def process_audio_stream(
                                 loc_lat = payload.get("lat")
                                 loc_lng = payload.get("lng")
                                 if loc_lat is not None and loc_lng is not None and not (loc_lat == 0 and loc_lng == 0):
-                                    session.state["user_lat"] = float(loc_lat)
-                                    session.state["user_lng"] = float(loc_lng)
+                                    record_user_telemetry(
+                                        session.state,
+                                        float(loc_lat),
+                                        float(loc_lng),
+                                        heading=payload.get("heading"),
+                                        gps_heading=payload.get("gpsHeading"),
+                                    )
                                     print(f"GPS atualizado via WS: ({loc_lat}, {loc_lng})", flush=True)
                         except Exception as parse_err:
                             print(f"Erro ao processar mensagem JSON do WS: {parse_err}", flush=True)

@@ -4,6 +4,20 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.1.0] - 2026-12-07
+
+### Added
+- Migração das rotas para **Google Maps Routes API v2** (`LESS_WALKING` / `FEWER_TRANSFERS`, `X-Goog-FieldMask` enxuto) e **Places API (New)** (`searchText` + `searchNearby` para pontos de referência conhecidos).
+- Integração com a **Urbes (Sorocaba)** em `agent/modules/urbes.py` com cache em disco (24h para horários e 7d para itinerários, plataforma e ponto no terminal), cruzamento automático em `buscarHorarios` e tools `consultarHorariosUrbes` e `consultarItinerarioUrbes`.
+- Novas tools de navegação: `orientarDirecaoPonto` (trajetória real de caminhada + bússola do celular) e `statusViagem` (distância real pelo trajeto das ruas com trânsito ao vivo `TRAFFIC_AWARE` + estimativa específica para ônibus).
+- Painel administrativo `/admin/` protegido por `ADMIN_TOKEN` (variáveis de ambiente em tempo real, manutenção, sessões ativas, usuários e auditoria).
+- Governança e versionamento automático: `AGENTS.md`, `tools/version.mjs` e `.githooks/pre-commit`, além do script leve sem Docker `run-local.bat`.
+
+### Changed
+- Atualização para `google-adk==2.16.0` e `google-genai==3.7.0`, eliminando o monkey patch de `GeminiLlmConnection` em `agent/main.py` e enxugando `agent/requirements.txt` para apenas as dependências diretas.
+- Máquina de alertas de desembarque (`/update-position`) corrigida para mirar o `arrival_stop` exato do ônibus com controle de estágios sem spam, e loop de envio GPS no frontend corrigido para não resetar em movimento.
+- CORS configurável via `ALLOWED_ORIGINS`, `README.md` sincronizado com `main` e atualizado, e limpeza de arquivos de log e testes exploratórios antigos.
+
 ## [1.0.0] - 2026-12-03
 
 ### Added

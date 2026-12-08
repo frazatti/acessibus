@@ -46,8 +46,8 @@ export default function App() {
   const [currentPos, setCurrentPos] = useState<{ lat: number; lng: number; heading: number | null; accuracy: number | null }>({
     lat: 0, lng: 0, heading: null, accuracy: null
   });
-  const currentPosRef = useRef<{ lat: number; lng: number; heading: number | null; accuracy: number | null; updatedAt: number; hasFix: boolean }>({
-    lat: 0, lng: 0, heading: null, accuracy: null, updatedAt: 0, hasFix: false
+  const currentPosRef = useRef<{ lat: number; lng: number; heading: number | null; gpsHeading: number | null; accuracy: number | null; updatedAt: number; hasFix: boolean }>({
+    lat: 0, lng: 0, heading: null, gpsHeading: null, accuracy: null, updatedAt: 0, hasFix: false
   });
   const [hasCustomTarget, setHasCustomTarget] = useState(false);
   const [targetPos, setTargetPos] = useState({
@@ -133,17 +133,31 @@ export default function App() {
             return;
           }
 
+          const gpsHeading =
+            typeof pos.coords.heading === 'number' &&
+            !Number.isNaN(pos.coords.heading) &&
+            typeof pos.coords.speed === 'number' &&
+            pos.coords.speed >= 0.8
+              ? pos.coords.heading
+              : currentPosRef.current.gpsHeading;
+
           setHasGpsFix(true);
           setGpsStatus(accuracy !== null ? `GPS ativo (±${Math.round(accuracy)} m)` : "GPS ativo");
           setCurrentPos(curr => {
             const next = { ...curr, lat, lng, accuracy };
-            currentPosRef.current = { ...next, updatedAt: now, hasFix: true };
+            currentPosRef.current = { ...next, gpsHeading, updatedAt: now, hasFix: true };
             return next;
           });
 
-          // Envia atualização imediata de localização se o WebSocket de voz estiver aberto
+          // Envia atualização imediata de localização + bússola/trajetória se o WebSocket de voz estiver aberto
           if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-            wsRef.current.send(JSON.stringify({ type: "LOCATION", lat, lng }));
+            wsRef.current.send(JSON.stringify({
+              type: "LOCATION",
+              lat,
+              lng,
+              heading: currentPosRef.current.heading,
+              gpsHeading,
+            }));
           }
         };
 
@@ -202,6 +216,7 @@ export default function App() {
           lat: pos.lat,
           lng: pos.lng,
           heading: pos.heading,
+          gpsHeading: pos.gpsHeading,
         };
         if (target.custom) {
           body.targetLat = target.lat;
@@ -441,6 +456,14 @@ export default function App() {
 
   // Alterna fala por toque/clique simples (100% compatível com TalkBack e VoiceOver)
   const handleMicToggle = () => {
+    // No iOS/Safari, solicita permissão da bússola dentro do gesto do usuário
+    const DeviceOrientationWithPerm = DeviceOrientationEvent as unknown as {
+      requestPermission?: () => Promise<string>;
+    };
+    if (typeof DeviceOrientationWithPerm?.requestPermission === 'function') {
+      DeviceOrientationWithPerm.requestPermission().catch(() => {});
+    }
+
     if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
       audioContextRef.current.resume().catch(e => console.error("Erro ao resumir AudioContext:", e));
     }
