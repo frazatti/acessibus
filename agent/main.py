@@ -96,10 +96,14 @@ async def admin_js():
 async def admin_overview(request: Request):
     require_admin(request)
     from modules.runner import active_audio_sessions, active_sessions
+    from modules.maps_cache import get_cache_stats
     sessions_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sessions")
     persisted = 0
     if os.path.isdir(sessions_dir):
-        persisted = sum(1 for f in os.listdir(sessions_dir) if f.endswith(".json") and f != "runtime_env.json")
+        persisted = sum(
+            1 for f in os.listdir(sessions_dir)
+            if f.endswith(".json") and f not in ("runtime_env.json", "urbes_cache.json", "maps_place_cache.json")
+        )
 
     return {
         "ok": True,
@@ -111,6 +115,7 @@ async def admin_overview(request: Request):
         "users_count": len(list_users()),
         "text_model": os.getenv("TEXT_MODEL", "gemini-2.5-flash"),
         "audio_model": os.getenv("AUDIO_MODEL", "gemini-3.1-flash-live-preview"),
+        "maps_cache": get_cache_stats(),
     }
 
 

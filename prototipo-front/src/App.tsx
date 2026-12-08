@@ -70,6 +70,7 @@ export default function App() {
   const streamRef = useRef<MediaStream | null>(null);
   const silenceSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const silenceFramesToSendRef = useRef(0);
+  const lastVoiceActivityRef = useRef<number>(Date.now());
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', isDarkMode ? 'dark' : 'light');
@@ -347,6 +348,7 @@ export default function App() {
 
         setIsRecording(true);
         setIsMuted(false);
+        lastVoiceActivityRef.current = Date.now();
         silenceFramesToSendRef.current = 6;
         setAudioStatus("Ouvindo... Toque novamente no microfone para enviar");
         wsRef.current?.send("START");
@@ -416,6 +418,7 @@ export default function App() {
           const currentTime = audioContextRef.current.currentTime;
           if (nextPlayTime < currentTime) nextPlayTime = currentTime;
 
+          lastVoiceActivityRef.current = Date.now();
           source.start(nextPlayTime);
           nextPlayTime += audioBuf.duration;
 
@@ -482,6 +485,7 @@ export default function App() {
       startRecording();
     } else if (isMuted) {
       setIsMuted(false);
+      lastVoiceActivityRef.current = Date.now();
       silenceFramesToSendRef.current = 6;
       setAudioStatus("Ouvindo... Toque novamente no microfone para enviar");
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -489,6 +493,7 @@ export default function App() {
       }
     } else {
       setIsMuted(true);
+      lastVoiceActivityRef.current = Date.now();
       silenceFramesToSendRef.current = 6;
       setAudioStatus("Microfone pausado. Aguardando resposta ou toque para falar novamente");
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -499,6 +504,22 @@ export default function App() {
 
   const handleMicToggleRef = useRef(handleMicToggle);
   handleMicToggleRef.current = handleMicToggle;
+
+  // Encerra sessão Live ociosa após 5 minutos sem atividade (economiza cota da API)
+  const stopRecordingRef = useRef(stopRecording);
+  stopRecordingRef.current = stopRecording;
+
+  useEffect(() => {
+    if (!isRecording) return;
+    const IDLE_MS = 5 * 60 * 1000;
+    const timer = setInterval(() => {
+      if (isMutedRef.current && Date.now() - lastVoiceActivityRef.current >= IDLE_MS) {
+        stopRecordingRef.current();
+        setAudioStatus("Chamada encerrada por inatividade. Toque no microfone para falar.");
+      }
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [isRecording]);
 
   // Atalho de Teclado para alternar microfone (Espaço, quando não está em input/botão)
   useEffect(() => {

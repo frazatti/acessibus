@@ -4,6 +4,14 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.2.0] - 2026-12-07
+
+### Added
+- Módulo `agent/modules/maps_cache.py` com cache persistente de `Place ID` (7 dias), cache geográfico por grade (~11 m) para `searchNearby` (24h) e `reverse_geocode` (10 min), skip automático de `searchNearby` quando o ponto já tem nome conhecido, e cache por sessão no `statusViagem` (< 100 m / < 45 s).
+- KPI **Cache Maps (Hit Rate)** no painel `/admin/` (`GET /admin/overview`) exibindo hits, misses, taxa de acerto e Place IDs cacheados.
+- Variável `ROUTES_TRAFFIC_AWARE` configurável no `/admin/` (padrão `false` = SKU Essentials da Routes API v2, ~50% mais barato).
+- Auto-desconexão da sessão de áudio Live após 5 minutos de inatividade mutada no frontend, evitando consumo ocioso de créditos Gemini Live.
+
 ## [1.1.1] - 2026-12-07
 
 ### Added

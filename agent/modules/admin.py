@@ -24,6 +24,7 @@ MANAGED_ENV_KEYS = {
     "GOOGLE_MAPS_KEY": {"secret": True, "default": "", "label": "Google Maps API Key"},
     "PROXIMITY_ALERT_METERS": {"secret": False, "default": "300", "label": "Distância Alerta Proximidade (m)"},
     "ARRIVAL_ALERT_METERS": {"secret": False, "default": "50", "label": "Distância Alerta Chegada (m)"},
+    "ROUTES_TRAFFIC_AWARE": {"secret": False, "default": "false", "label": "Trânsito ao vivo no statusViagem (true=Pro / false=Essentials)"},
     "MAINTENANCE_MODE": {"secret": False, "default": "false", "label": "Modo Manutenção (true/false)"},
 }
 
@@ -141,7 +142,7 @@ def save_runtime_env(updates: Dict[str, str]) -> Dict[str, str]:
                 val = str(num)
             except ValueError:
                 raise HTTPException(status_code=400, detail=f"{key} deve ser um número entre 10 e 5000.")
-        if key == "MAINTENANCE_MODE":
+        if key in ("MAINTENANCE_MODE", "ROUTES_TRAFFIC_AWARE"):
             val = "true" if val.lower() in ("true", "1", "yes", "on") else "false"
 
         os.environ[key] = val

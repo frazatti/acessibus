@@ -46,7 +46,13 @@ def _buscar_referencia_proxima(
     raio_terminal: float = 150.0,
     nome_atual: str = "",
 ) -> Optional[str]:
-    """Usa Places API (New) searchNearby com raio restrito (60m geral / 150m terminais) para evitar referências distantes."""
+    """Usa Places API (New) searchNearby com cache geográfico (~11m, 24h) e raio restrito (60m geral / 150m terminais)."""
+    from modules.maps_cache import get_cached_nearby, set_cached_nearby
+
+    hit, cached_val = get_cached_nearby(float(lat), float(lng), raio_geral, raio_terminal)
+    if hit:
+        return cached_val
+
     try:
         max_radius = max(float(raio_geral), float(raio_terminal))
         resp = requests.post(
@@ -89,6 +95,7 @@ def _buscar_referencia_proxima(
 
         places = resp.json().get("places") or []
         if not places:
+            set_cached_nearby(float(lat), float(lng), raio_geral, raio_terminal, None)
             return None
 
         transit_types = {"bus_station", "transit_station", "train_station", "subway_station"}
@@ -116,14 +123,17 @@ def _buscar_referencia_proxima(
             if p.get("primaryType") in transit_types or (p_types & transit_types):
                 name = (p.get("displayName") or {}).get("text", "")
                 if is_valid_name(name) and dist_m(p) <= raio_terminal:
+                    set_cached_nearby(float(lat), float(lng), raio_geral, raio_terminal, name)
                     return name
 
         # 2. Demais marcos conhecidos somente se estiverem dentro de `raio_geral`
         for p in places:
             name = (p.get("displayName") or {}).get("text", "")
             if is_valid_name(name) and dist_m(p) <= raio_geral:
+                set_cached_nearby(float(lat), float(lng), raio_geral, raio_terminal, name)
                 return name
 
+        set_cached_nearby(float(lat), float(lng), raio_geral, raio_terminal, None)
         return None
     except Exception as e:
         print(f"[Places Nearby] erro ao buscar referência próxima: {e}", flush=True)
@@ -149,15 +159,20 @@ def obterLocalizacaoAtual(tool_context=None) -> dict:
         }
 
     try:
-        resultado = gmaps.reverse_geocode(
-            (lat, lng),
-            language="pt-BR",
-            result_type=["street_address", "premise", "route"],
-        )
-        if not resultado:
-            resultado = gmaps.reverse_geocode((lat, lng), language="pt-BR")
+        from modules.maps_cache import get_cached_revgeo, set_cached_revgeo
 
-        endereco = resultado[0].get("formatted_address", f"{lat},{lng}") if resultado else f"{lat},{lng}"
+        endereco = get_cached_revgeo(float(lat), float(lng))
+        if not endereco:
+            resultado = gmaps.reverse_geocode(
+                (lat, lng),
+                language="pt-BR",
+                result_type=["street_address", "premise", "route"],
+            )
+            if not resultado:
+                resultado = gmaps.reverse_geocode((lat, lng), language="pt-BR")
+
+            endereco = resultado[0].get("formatted_address", f"{lat},{lng}") if resultado else f"{lat},{lng}"
+            set_cached_revgeo(float(lat), float(lng), endereco)
         referencia = _buscar_referencia_proxima(lat, lng, raio_geral=50.0, raio_terminal=50.0, nome_atual=endereco)
         accuracy = tool_context.state.get("user_accuracy")
         print(f"GPS resolvido: ({lat}, {lng}) -> {endereco} (ref: {referencia}, acc: {accuracy})", flush=True)
@@ -210,6 +225,13 @@ def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
             user_lat = float(u_lat)
             user_lng = float(u_lng)
 
+    from modules.maps_cache import get_cached_place_id, set_cached_place_id
+
+    cached_pid = get_cached_place_id(endereco, user_lat, user_lng)
+    if cached_pid:
+        print(f"[MapsCache] Place ID em cache para '{endereco}' -> {cached_pid}", flush=True)
+        return cached_pid
+
     # 1. Tenta Places API (New) — mais precisa para pontos de interesse e nomes populares
     try:
         payload = {
@@ -241,6 +263,7 @@ def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
             if places and places[0].get("id"):
                 place_id = places[0]["id"]
                 name = places[0].get("displayName", {}).get("text", endereco)
+                set_cached_place_id(endereco, user_lat, user_lng, place_id)
                 print(f"[Places API New] '{endereco}' -> {name} ({place_id})", flush=True)
                 return place_id
         else:
@@ -264,7 +287,9 @@ def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
         resultadoGeocode = gmaps.geocode(endereco, **geocode_kwargs)
         if not resultadoGeocode:
             return None
-        return resultadoGeocode[0]['place_id']
+        place_id = resultadoGeocode[0]['place_id']
+        set_cached_place_id(endereco, user_lat, user_lng, place_id)
+        return place_id
     except Exception as e:
         print(f"Erro no geocoding: {e}")
         return None
@@ -306,7 +331,8 @@ def _compute_route_distance_eta(
             "units": "METRIC",
         }
         if travel_mode == "DRIVE":
-            body["routingPreference"] = "TRAFFIC_AWARE"
+            use_traffic = (os.getenv("ROUTES_TRAFFIC_AWARE", "false") or "false").lower() == "true"
+            body["routingPreference"] = "TRAFFIC_AWARE" if use_traffic else "TRAFFIC_UNAWARE"
 
         resp = requests.post(
             "https://routes.googleapis.com/directions/v2:computeRoutes",
@@ -457,15 +483,25 @@ def statusViagem(tool_context=None) -> dict:
     t_lng = st.get("target_lng")
     t_nome = st.get("target_stop_name") or "ponto de descida"
 
-    endereco_atual = None
-    try:
-        rev = gmaps.reverse_geocode((u_lat, u_lng), language="pt-BR", result_type=["street_address", "route"])
-        if not rev:
-            rev = gmaps.reverse_geocode((u_lat, u_lng), language="pt-BR")
-        if rev:
-            endereco_atual = rev[0].get("formatted_address")
-    except Exception:
-        pass
+    from modules.maps_cache import (
+        get_cached_revgeo,
+        set_cached_revgeo,
+        record_route_status_hit,
+        record_route_status_miss,
+    )
+
+    endereco_atual = get_cached_revgeo(float(u_lat), float(u_lng))
+    if not endereco_atual:
+        try:
+            rev = gmaps.reverse_geocode((u_lat, u_lng), language="pt-BR", result_type=["street_address", "route"])
+            if not rev:
+                rev = gmaps.reverse_geocode((u_lat, u_lng), language="pt-BR")
+            if rev:
+                endereco_atual = rev[0].get("formatted_address")
+                if endereco_atual:
+                    set_cached_revgeo(float(u_lat), float(u_lng), endereco_atual)
+        except Exception:
+            pass
 
     if t_lat is None or t_lng is None:
         return {
@@ -475,8 +511,31 @@ def statusViagem(tool_context=None) -> dict:
             "mensagem": "Nenhum destino de viagem definido ainda.",
         }
 
-    # Distância real pelo trajeto das ruas com trânsito ao vivo via Routes API v2
-    route_info = _compute_route_distance_eta(float(u_lat), float(u_lng), float(t_lat), float(t_lng), travel_mode="DRIVE")
+    # Cache curto por sessão: reaproveita se deslocou < 100m e < 45s para o mesmo destino
+    now_ts = time.time()
+    last_sr = st.get("_last_status_route")
+    route_info = None
+    if (
+        isinstance(last_sr, dict)
+        and last_sr.get("target_lat") == t_lat
+        and last_sr.get("target_lng") == t_lng
+        and (now_ts - float(last_sr.get("ts", 0))) < 45.0
+        and _haversine_m(float(u_lat), float(u_lng), float(last_sr["lat"]), float(last_sr["lng"])) < 100.0
+    ):
+        route_info = last_sr.get("route_info")
+        record_route_status_hit()
+    else:
+        record_route_status_miss()
+        route_info = _compute_route_distance_eta(float(u_lat), float(u_lng), float(t_lat), float(t_lng), travel_mode="DRIVE")
+        if route_info:
+            st["_last_status_route"] = {
+                "ts": now_ts,
+                "lat": float(u_lat),
+                "lng": float(u_lng),
+                "target_lat": t_lat,
+                "target_lng": t_lng,
+                "route_info": route_info,
+            }
     dist_reta = int(_haversine_m(float(u_lat), float(u_lng), float(t_lat), float(t_lng)))
     dist_m = route_info["distancia_metros"] if route_info and route_info.get("distancia_metros") is not None else dist_reta
 
@@ -597,13 +656,18 @@ def buscarHorarios(
                     step_dur = (step.get("localizedValues") or {}).get("staticDuration", {}).get("text", "")
                     if mode == "TRANSIT":
                         td = step.get("transitDetails") or {}
+                        from modules.maps_cache import is_raw_street_address, record_nearby_skipped
+
                         sd = td.get("stopDetails") or {}
                         dep_stop_obj = sd.get("departureStop") or {}
                         dep_stop = dep_stop_obj.get("name", "")
                         dep_latlng = (dep_stop_obj.get("location") or {}).get("latLng") or {}
                         dep_ref = None
                         if dep_latlng.get("latitude") is not None:
-                            dep_ref = _buscar_referencia_proxima(dep_latlng["latitude"], dep_latlng["longitude"], raio_geral=60.0, raio_terminal=150.0, nome_atual=dep_stop)
+                            if is_raw_street_address(dep_stop):
+                                dep_ref = _buscar_referencia_proxima(dep_latlng["latitude"], dep_latlng["longitude"], raio_geral=60.0, raio_terminal=150.0, nome_atual=dep_stop)
+                            else:
+                                record_nearby_skipped()
                             if boarding_lat is None:
                                 boarding_lat = dep_latlng["latitude"]
                                 boarding_lng = dep_latlng["longitude"]
@@ -614,7 +678,10 @@ def buscarHorarios(
                         arr_latlng = (arr_stop_obj.get("location") or {}).get("latLng") or {}
                         arr_ref = None
                         if arr_latlng.get("latitude") is not None:
-                            arr_ref = _buscar_referencia_proxima(arr_latlng["latitude"], arr_latlng["longitude"], raio_geral=60.0, raio_terminal=150.0, nome_atual=arr_stop)
+                            if is_raw_street_address(arr_stop):
+                                arr_ref = _buscar_referencia_proxima(arr_latlng["latitude"], arr_latlng["longitude"], raio_geral=60.0, raio_terminal=150.0, nome_atual=arr_stop)
+                            else:
+                                record_nearby_skipped()
 
                         if arr_latlng.get("latitude") is not None and stop_name == "destino":
                             target_lat = arr_latlng["latitude"]

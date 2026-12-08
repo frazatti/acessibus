@@ -98,6 +98,11 @@ async function renderOverview() {
         <div class="kpi-value">${data.users_count}</div>
         <div class="kpi-sub">users.json</div>
       </div>
+      <div class="card">
+        <div class="kpi-label">Cache Maps (Hit Rate)</div>
+        <div class="kpi-value">${data.maps_cache ? `${data.maps_cache.hit_rate_pct}%` : '0%'}</div>
+        <div class="kpi-sub">${data.maps_cache ? `${data.maps_cache.hits} hits · ${data.maps_cache.misses} misses · ${data.maps_cache.place_ids_cached} Place IDs` : 'Sem dados'}</div>
+      </div>
     </div>
 
     <div class="card">
