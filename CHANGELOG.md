@@ -4,6 +4,11 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.6.1] - 2026-12-08
+
+### Changed
+- Ajustes internos de renderização gráfica e atualização do build de produção do frontend.
+
 ## [1.6.0] - 2026-12-08
 
 ### Added
