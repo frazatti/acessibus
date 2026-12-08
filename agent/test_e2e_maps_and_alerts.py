@@ -7,7 +7,7 @@ import sys
 AGENT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__)))
 sys.path.insert(0, AGENT_DIR)
 
-from acessibus.agent import obterLocalizacaoAtual, buscarPlaceId, buscarHorarios
+from acessibus.agent import obterLocalizacaoAtual, buscarPlaceId, buscarHorarios, consultarHorariosUrbes
 from main import PositionRequest, update_position, health
 from modules import runner as runner_mod
 
@@ -108,6 +108,12 @@ async def main():
     print("\nMensagens injetadas no agente de voz:")
     for i, m in enumerate(injected_messages, 1):
         print(f"  {i}. {m}")
+
+    print("\n=== 6. Testando consultarHorariosUrbes('52') (validação de cache 24h) ===")
+    u52 = consultarHorariosUrbes("52")
+    print("Urbes linha 52:", json.dumps(u52, ensure_ascii=False))
+    assert u52["encontrada"] is True
+    assert "cache" in u52["fonte"], f"Esperava cache na segunda consulta, veio {u52['fonte']}"
 
     print("\nTODOS OS TESTES E2E PASSARAM COM SUCESSO!")
 

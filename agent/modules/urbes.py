@@ -1,0 +1,210 @@
+import json
+import os
+import re
+import time
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+import requests
+
+URBES_URL = "https://www.urbes.com.br/consulta-horarios"
+USER_AGENT = "AcessiBus-Uniso/1.0 (Projeto de Extensao Acessibilidade)"
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SESSIONS_DIR = os.path.join(BASE_DIR, "sessions")
+CACHE_PATH = os.path.join(SESSIONS_DIR, "urbes_cache.json")
+
+LINES_INDEX_TTL_SEC = 7 * 24 * 3600  # 7 dias para índice de linhas
+SCHEDULE_TTL_SEC = 24 * 3600         # 24 horas para tabela de horários de cada linha
+
+DAY_KEYS = ["dias_uteis", "sabado", "domingo", "especiais"]
+
+
+def _normalize_line_code(code: str) -> str:
+    """Normaliza código de linha: '06' -> '6', ' 52 ' -> '52', 'A181' -> 'A181'."""
+    s = re.sub(r"\s+", "", (code or "").upper())
+    # Remove zeros à esquerda se for puramente numérico (ex: '06' -> '6')
+    if s.isdigit():
+        s = str(int(s))
+    return s
+
+
+def _load_cache() -> Dict[str, Any]:
+    if not os.path.exists(CACHE_PATH):
+        return {"lines_index": {}, "lines_index_ts": 0, "schedules": {}}
+    try:
+        with open(CACHE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            data.setdefault("lines_index", {})
+            data.setdefault("lines_index_ts", 0)
+            data.setdefault("schedules", {})
+            return data
+    except Exception:
+        pass
+    return {"lines_index": {}, "lines_index_ts": 0, "schedules": {}}
+
+
+def _save_cache(data: Dict[str, Any]) -> None:
+    try:
+        os.makedirs(SESSIONS_DIR, exist_ok=True)
+        with open(CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        print(f"[Urbes] Aviso ao salvar cache: {e}", flush=True)
+
+
+def _fetch_lines_index(cache: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
+    """Mapeia código normalizado da linha (ex: '52', 'A181', '48/2') -> {'value': '52', 'nome': '...'}."""
+    now = time.time()
+    if cache.get("lines_index") and (now - cache.get("lines_index_ts", 0)) < LINES_INDEX_TTL_SEC:
+        return cache["lines_index"]
+
+    try:
+        resp = requests.get(URBES_URL, timeout=10, headers={"User-Agent": USER_AGENT})
+        if resp.status_code != 200:
+            return cache.get("lines_index") or {}
+
+        index: Dict[str, Dict[str, str]] = {}
+        for val, label in re.findall(r'<option[^>]*value=["\']([^"\']*)["\'][^>]*>([^<]+)</option>', resp.text, re.I):
+            val = val.strip()
+            label = label.strip()
+            if not val or val == "-1":
+                continue
+            # Extrai o código entre parênteses no final, ex: "Cidade Universitária ( 52 )"
+            m = re.search(r"\(\s*([^)]+?)\s*\)\s*$", label)
+            code_raw = m.group(1) if m else val
+            norm_code = _normalize_line_code(code_raw)
+            entry = {"value": val, "codigo": code_raw.strip(), "nome": label}
+            index[norm_code] = entry
+            # Também indexa pelo value direto caso difira
+            norm_val = _normalize_line_code(val)
+            if norm_val not in index:
+                index[norm_val] = entry
+
+        if index:
+            cache["lines_index"] = index
+            cache["lines_index_ts"] = now
+            _save_cache(cache)
+        return index
+    except Exception as e:
+        print(f"[Urbes] Erro ao carregar índice de linhas: {e}", flush=True)
+        return cache.get("lines_index") or {}
+
+
+def _parse_schedule_html(html: str) -> Dict[str, Dict[str, List[str]]]:
+    """Extrai horários de cada tabela (dias_uteis, sabado, domingo, especiais) agrupados por coluna (Terminal/Bairro)."""
+    tables = list(re.finditer(r'<table[^>]*class="table table-bordered table-hover"[^>]*>(.*?)</table>', html, re.S | re.I))
+    parsed: Dict[str, Dict[str, List[str]]] = {}
+
+    for idx, match in enumerate(tables):
+        if idx >= len(DAY_KEYS):
+            break
+        day_key = DAY_KEYS[idx]
+        table_html = match.group(1)
+
+        thead_m = re.search(r"<thead>(.*?)</thead>", table_html, re.S | re.I)
+        tbody_m = re.search(r"<tbody>(.*?)</tbody>", table_html, re.S | re.I)
+        if not thead_m or not tbody_m:
+            parsed[day_key] = {}
+            continue
+
+        headers = [
+            re.sub(r"<[^>]+>", "", h).strip()
+            for h in re.findall(r"<td[^>]*>(.*?)</td>", thead_m.group(1), re.S | re.I)
+        ]
+
+        cols: Dict[str, set] = {}
+        for row_html in re.findall(r"<tr[^>]*>(.*?)</tr>", tbody_m.group(1), re.S | re.I):
+            cells = re.findall(r"<td[^>]*>(.*?)</td>", row_html, re.S | re.I)
+            for col_i, cell_html in enumerate(cells):
+                if col_i >= len(headers):
+                    continue
+                col_name = headers[col_i] or f"Origem_{col_i}"
+                text = re.sub(r"<[^>]+>", "", cell_html).strip()
+                time_m = re.search(r"\b(\d{2}:\d{2})\b", text)
+                if time_m:
+                    cols.setdefault(col_name, set()).add(time_m.group(1))
+
+        parsed[day_key] = {k: sorted(v) for k, v in cols.items()}
+
+    return parsed
+
+
+def _get_current_day_key(now: Optional[datetime] = None) -> str:
+    dt = now or datetime.now()
+    wd = dt.weekday()  # 0=seg .. 5=sab, 6=dom
+    if wd == 5:
+        return "sabado"
+    if wd == 6:
+        return "domingo"
+    return "dias_uteis"
+
+
+def _filter_upcoming(times: List[str], ref_hhmm: str, limit: int = 4) -> List[str]:
+    upcoming = [t for t in times if t >= ref_hhmm]
+    return upcoming[:limit]
+
+
+def get_urbes_line_schedule(linha: str, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
+    """Retorna os próximos horários oficiais da Urbes para uma linha (com cache em disco de 24h)."""
+    norm = _normalize_line_code(linha)
+    if not norm:
+        return None
+
+    cache = _load_cache()
+    index = _fetch_lines_index(cache)
+    line_meta = index.get(norm)
+    if not line_meta:
+        return None
+
+    line_value = line_meta["value"]
+    schedules = cache.get("schedules", {})
+    cached = schedules.get(line_value)
+    ts_now = time.time()
+
+    if cached and (ts_now - cached.get("ts", 0)) < SCHEDULE_TTL_SEC:
+        table = cached["data"]
+        source = "cache"
+    else:
+        try:
+            resp = requests.post(
+                URBES_URL,
+                data={"linha": line_value},
+                timeout=10,
+                headers={"User-Agent": USER_AGENT},
+            )
+            if resp.status_code != 200:
+                return None
+            table = _parse_schedule_html(resp.text)
+            schedules[line_value] = {"ts": ts_now, "nome": line_meta["nome"], "data": table}
+            cache["schedules"] = schedules
+            _save_cache(cache)
+            source = "urbes_live"
+            print(f"[Urbes] Horários da linha {line_meta['codigo']} sincronizados e cacheados por 24h.", flush=True)
+        except Exception as e:
+            print(f"[Urbes] Erro ao buscar linha {line_value}: {e}", flush=True)
+            if cached:
+                table = cached["data"]
+                source = "cache_stale"
+            else:
+                return None
+
+    dt = now or datetime.now()
+    day_key = _get_current_day_key(dt)
+    ref_hhmm = dt.strftime("%H:%M")
+    day_table = table.get(day_key) or {}
+
+    proximas = {
+        origem: _filter_upcoming(horarios, ref_hhmm, limit=4)
+        for origem, horarios in day_table.items()
+    }
+
+    return {
+        "fonte": f"urbes ({source})",
+        "linha": line_meta["codigo"],
+        "nome_linha": line_meta["nome"],
+        "tipo_dia": day_key,
+        "hora_referencia": ref_hhmm,
+        "proximas_saidas": proximas,
+        "total_horarios_dia": {k: len(v) for k, v in day_table.items()},
+    }

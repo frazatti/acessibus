@@ -240,6 +240,18 @@ def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
         return None
 
 
+def consultarHorariosUrbes(linha: str) -> dict:
+    """Consulta a tabela oficial de horários da Urbes (Sorocaba) para uma linha específica (com cache de 24h)."""
+    from modules.urbes import get_urbes_line_schedule
+    res = get_urbes_line_schedule(linha)
+    if not res:
+        return {
+            "encontrada": False,
+            "erro": f"Não encontrei a linha '{linha}' na tabela oficial da Urbes (Sorocaba).",
+        }
+    return {"encontrada": True, **res}
+
+
 def buscarHorarios(
     id_origem: str,
     id_destino: str,
@@ -358,6 +370,16 @@ def buscarHorarios(
                             passo_onibus["referencia_embarque"] = dep_ref
                         if arr_ref and arr_ref.lower() not in arr_stop.lower():
                             passo_onibus["referencia_desembarque"] = arr_ref
+
+                        # Cruza automaticamente com a tabela oficial da Urbes (cache 24h)
+                        if line_name:
+                            from modules.urbes import get_urbes_line_schedule
+                            urbes_info = get_urbes_line_schedule(line_name)
+                            if urbes_info:
+                                passo_onibus["horarios_oficiais_urbes"] = {
+                                    "tipo_dia": urbes_info["tipo_dia"],
+                                    "proximas_saidas": urbes_info["proximas_saidas"],
+                                }
                         passos.append(passo_onibus)
                     else:
                         instr = (step.get("navigationInstruction") or {}).get("instructions", "")
@@ -454,6 +476,8 @@ acessiBusTextAgent = Agent(
     **Regras de Comunicação (MUITO IMPORTANTE):**
     - Seja EXTREMAMENTE breve, direto e use linguagem do dia a dia.
     - Sempre que a rota trouxer `referencia_embarque` ou `referencia_desembarque` (ex: um terminal, praça ou local conhecido), cite esse ponto de referência junto com o endereço para facilitar a orientação.
+    - Sempre que a rota trouxer `horarios_oficiais_urbes`, cruze com o horário do Maps; se houver diferença, informe o horário oficial de saída da Urbes para o usuário não perder o ônibus.
+    - Se o usuário perguntar apenas o horário de uma linha de Sorocaba (ex: "que horas sai o 52?"), use diretamente `consultarHorariosUrbes`.
     - Dê as instruções em formato de Markdown usando **negrito** para destacar os nomes dos locais e ônibus.
     - Formate em bullet points curtos para facilitar a leitura.
 
@@ -468,30 +492,8 @@ acessiBusTextAgent = Agent(
     3. Use `buscarHorarios` com `coordenadas_origem` (ou `place_id` de origem) e o `place_id` de destino.
     4. Retorne apenas o passo-a-passo. NUNCA cite os dados brutos da API, place IDs, coordenadas nem explique as ferramentas usadas.
     """,
-    tools=[obterLocalizacaoAtual, buscarHorarios, buscarPlaceId]
+    tools=[obterLocalizacaoAtual, buscarHorarios, buscarPlaceId, consultarHorariosUrbes]
 )
-
-
-def reload_agent_config() -> dict:
-    """Recarrega modelos e cliente Google Maps em memória após alteração via painel admin."""
-    global gmaps, TEXT_MODEL, AUDIO_MODEL, API_MAPS
-    new_text_model = os.getenv("TEXT_MODEL", "gemini-2.5-flash")
-    new_audio_model = os.getenv("AUDIO_MODEL", "gemini-3.1-flash-live-preview")
-    new_maps_key = os.getenv("GOOGLE_MAPS_KEY", API_MAPS)
-
-    TEXT_MODEL = new_text_model
-    AUDIO_MODEL = new_audio_model
-    acessiBusTextAgent.model = new_text_model
-    acessiBusAudioAgent.model = new_audio_model
-
-    if new_maps_key and new_maps_key != API_MAPS:
-        API_MAPS = new_maps_key
-        gmaps = googlemaps.Client(key=API_MAPS)
-
-    return {
-        "text_model": TEXT_MODEL,
-        "audio_model": AUDIO_MODEL,
-    }
 
 acessiBusAudioAgent = Agent(
     name='acessibus_audio',
@@ -523,8 +525,9 @@ acessiBusAudioAgent = Agent(
     - NUNCA descreva seu processo mental ou cite nomes de ferramentas que está chamando em plano de fundo.
     - Seja literal, simples e direto: "O ônibus vai passar às 14 horas e 10 minutos. Ande até o ponto da Praça e pegue a linha Bairro."
     - Sempre que a rota informar `referencia_embarque` ou `referencia_desembarque` (como um terminal ou local conhecido), fale esse ponto de referência junto com a rua, pois facilita muito para o passageiro se localizar.
+    - Sempre que a rota trouxer `horarios_oficiais_urbes`, verifique se bate com o horário do Maps; se divergir, avise o passageiro com o horário oficial de saída da Urbes. Se ele perguntar apenas o horário de uma linha de Sorocaba, use `consultarHorariosUrbes`.
     """,
-    tools=[obterLocalizacaoAtual, buscarHorarios, buscarPlaceId]
+    tools=[obterLocalizacaoAtual, buscarHorarios, buscarPlaceId, consultarHorariosUrbes]
 )
 
 
