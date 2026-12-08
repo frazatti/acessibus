@@ -86,6 +86,21 @@ export default function App() {
   const silenceSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const silenceFramesToSendRef = useRef(0);
   const lastVoiceActivityRef = useRef<number>(Date.now());
+  const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const nextPlayTimeRef = useRef<number>(0);
+  const pttPressStartRef = useRef<number | null>(null);
+  const pttSuppressClickRef = useRef<boolean>(false);
+
+  const clearPlaybackQueue = () => {
+    activeSourcesRef.current.forEach((src) => {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch { /* ignore */ }
+    });
+    activeSourcesRef.current.clear();
+    nextPlayTimeRef.current = 0;
+  };
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', isDarkMode ? 'dark' : 'light');
@@ -326,15 +341,46 @@ export default function App() {
 
 
   // ===================== ÁUDIO LOGIC =====================
+  const downsampleTo16kPcm = (input: Float32Array, inputSampleRate: number): Int16Array => {
+    const targetRate = 16000;
+    if (inputSampleRate === targetRate) {
+      const pcm = new Int16Array(input.length);
+      for (let i = 0; i < input.length; i++) {
+        const s = Math.max(-1, Math.min(1, input[i]));
+        pcm[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+      return pcm;
+    }
+    const ratio = inputSampleRate / targetRate;
+    const outLen = Math.max(1, Math.round(input.length / ratio));
+    const pcm = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const start = Math.floor(i * ratio);
+      const end = Math.min(input.length, Math.floor((i + 1) * ratio));
+      let sum = 0;
+      let count = 0;
+      for (let j = start; j < end; j++) {
+        sum += input[j];
+        count++;
+      }
+      const avg = count > 0 ? sum / count : input[Math.min(start, input.length - 1)];
+      const s = Math.max(-1, Math.min(1, avg));
+      pcm[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+    }
+    return pcm;
+  };
+
   const startRecording = async () => {
     if (audioContextRef.current) return;
     let startingContext: AudioContext | undefined;
     try {
       const AudioCtx = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) throw new Error("AudioContext não suportado");
-      const audioContext = new AudioCtx({ sampleRate: 16000 });
+      // Usa taxa nativa do dispositivo (44.1/48 kHz no celular) para evitar áudio picotado por resampling
+      const audioContext = new AudioCtx();
       startingContext = audioContext;
       audioContextRef.current = audioContext;
+      nextPlayTimeRef.current = 0;
       if (audioContext.state === 'suspended') {
         await audioContext.resume();
       }
@@ -343,7 +389,7 @@ export default function App() {
 
       // Keep-alive de silêncio para evitar auto-suspend no iOS/Safari
       try {
-        const silenceBuffer = audioContext.createBuffer(1, 1, 22050);
+        const silenceBuffer = audioContext.createBuffer(1, 1, audioContext.sampleRate);
         const silenceSource = audioContext.createBufferSource();
         silenceSource.buffer = silenceBuffer;
         silenceSource.loop = true;
@@ -356,7 +402,12 @@ export default function App() {
 
       setAudioStatus("Acessando microfone...");
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, sampleRate: 16000 }
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        }
       });
 
       if (audioContext.state === 'suspended') {
@@ -380,6 +431,8 @@ export default function App() {
       const accParam = pos.accuracy !== null ? `&accuracy=${encodeURIComponent(Math.round(pos.accuracy))}` : '';
       const gpsQuery = pos.hasFix ? `?lat=${encodeURIComponent(pos.lat)}&lng=${encodeURIComponent(pos.lng)}${accParam}` : '';
       const socket = new WebSocket(`${protocol}//${wsHost}/ws/chat/${credentials.userId}/${credentials.sessionId}${gpsQuery}`);
+      // binaryType='arraybuffer' garante entrega síncrona na ordem exata (evita chunks fora de ordem/picotados)
+      socket.binaryType = 'arraybuffer';
 
       wsRef.current = socket;
       socket.onopen = async () => {
@@ -405,64 +458,96 @@ export default function App() {
 
         setIsRecording(true);
         setIsMuted(false);
+        isMutedRef.current = false;
         lastVoiceActivityRef.current = Date.now();
         silenceFramesToSendRef.current = 6;
         confirmMicrophone(true);
-        setAudioStatus("Ouvindo... Toque novamente no microfone para enviar");
+        setAudioStatus("Ouvindo... Solte ou toque novamente no microfone para enviar");
         socket.send("START");
 
         const source = audioContext.createMediaStreamSource(stream);
+        // Filtro de faixa vocal (120 Hz – 3800 Hz): corta ronco grave do motor de ônibus e chiado de vento
+        const highpass = audioContext.createBiquadFilter();
+        highpass.type = 'highpass';
+        highpass.frequency.value = 120;
+        const lowpass = audioContext.createBiquadFilter();
+        lowpass.type = 'lowpass';
+        lowpass.frequency.value = 3800;
+
         const processor = audioContext.createScriptProcessor(4096, 1, 1);
 
         processor.onaudioprocess = (e) => {
-          if (wsRef.current !== socket || socket.readyState !== WebSocket.OPEN) return;
-          const inputData = e.inputBuffer.getChannelData(0);
-          const pcmData = new Int16Array(inputData.length);
-
-          if (isMutedRef.current) {
-            if (silenceFramesToSendRef.current > 0) {
-              silenceFramesToSendRef.current--;
-              const silentPcm = new Int16Array(inputData.length);
-              socket.send(silentPcm.buffer);
-            } else {
-              const outputData = e.outputBuffer.getChannelData(0);
-              outputData.fill(0);
-              return;
-            }
-          } else {
-            silenceFramesToSendRef.current = 6;
-          }
-
-          if (!isMutedRef.current) {
-            for (let i = 0; i < inputData.length; i++) {
-              const s = Math.max(-1, Math.min(1, inputData[i]));
-              pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-            }
-            socket.send(pcmData.buffer);
-          }
-
           const outputData = e.outputBuffer.getChannelData(0);
           outputData.fill(0);
+
+          if (wsRef.current !== socket || socket.readyState !== WebSocket.OPEN) return;
+          const inputData = e.inputBuffer.getChannelData(0);
+
+          // Anti-eco no celular: enquanto o assistente fala no alto-falante, não reenvia eco para o microfone
+          const isAssistantSpeaking = audioContext.currentTime < nextPlayTimeRef.current - 0.02;
+
+          if (isMutedRef.current || isAssistantSpeaking) {
+            if (isMutedRef.current && silenceFramesToSendRef.current > 0) {
+              silenceFramesToSendRef.current--;
+              const silentLen = Math.max(1, Math.round(inputData.length / (audioContext.sampleRate / 16000)));
+              socket.send(new Int16Array(silentLen).buffer);
+            }
+            return;
+          }
+
+          silenceFramesToSendRef.current = 6;
+
+          // Gate de ruído de fundo (evita ruído ambiente/ônibus disparando áudio sujo)
+          let energy = 0;
+          for (let i = 0; i < inputData.length; i++) {
+            energy += inputData[i] * inputData[i];
+          }
+          const rms = Math.sqrt(energy / inputData.length);
+          const pcmData = rms < 0.008
+            ? new Int16Array(Math.max(1, Math.round(inputData.length / (audioContext.sampleRate / 16000))))
+            : downsampleTo16kPcm(inputData, audioContext.sampleRate);
+
+          if (rms >= 0.008) {
+            lastVoiceActivityRef.current = Date.now();
+          }
+          socket.send(pcmData.buffer as ArrayBuffer);
         };
 
-        source.connect(processor);
+        source.connect(highpass);
+        highpass.connect(lowpass);
+        lowpass.connect(processor);
         processor.connect(audioContext.destination);
       };
 
-      let nextPlayTime = 0;
-
-      socket.onmessage = async (event) => {
+      socket.onmessage = (event) => {
         try {
           if (wsRef.current !== socket) return;
 
-          if (audioContext.state === 'suspended') {
-            await audioContext.resume();
+          // Mensagens de controle JSON (ex: interrupção de fala pelo servidor)
+          if (typeof event.data === 'string') {
+            try {
+              const ctrl = JSON.parse(event.data);
+              if (ctrl?.type === 'INTERRUPTED') {
+                clearPlaybackQueue();
+              }
+            } catch { /* ignore */ }
+            return;
           }
 
-          const buffer = await event.data.arrayBuffer();
-          if (wsRef.current !== socket) return;
-          const int16Data = new Int16Array(buffer);
+          if (!(event.data instanceof ArrayBuffer) || event.data.byteLength < 2) return;
 
+          // Half-duplex: assim que o assistente começa a responder, muta o microfone automaticamente
+          if (!isMutedRef.current) {
+            isMutedRef.current = true;
+            setIsMuted(true);
+            setAudioStatus("Assistente respondendo... Toque ou segure o microfone para falar");
+          }
+
+          if (audioContext.state === 'suspended') {
+            void audioContext.resume();
+          }
+
+          const int16Data = new Int16Array(event.data);
           const audioBuf = audioContext.createBuffer(1, int16Data.length, 24000);
           const channel = audioBuf.getChannelData(0);
 
@@ -475,14 +560,22 @@ export default function App() {
           source.connect(audioContext.destination);
 
           const currentTime = audioContext.currentTime;
-          if (nextPlayTime < currentTime) nextPlayTime = currentTime;
+          // Jitter buffer de 120ms ao iniciar/retomar fila evita picotes na rede móvel
+          if (nextPlayTimeRef.current < currentTime + 0.02) {
+            nextPlayTimeRef.current = currentTime + 0.12;
+          }
+
+          activeSourcesRef.current.add(source);
+          source.onended = () => {
+            activeSourcesRef.current.delete(source);
+          };
 
           lastVoiceActivityRef.current = Date.now();
-          source.start(nextPlayTime);
-          nextPlayTime += audioBuf.duration;
+          source.start(nextPlayTimeRef.current);
+          nextPlayTimeRef.current += audioBuf.duration;
 
         } catch (e) {
-          console.error("Ignorando mensagem de texto via WebSocket...", e);
+          console.error("Erro ao processar chunk de áudio via WebSocket:", e);
         }
       };
 
@@ -509,6 +602,7 @@ export default function App() {
     setIsMuted(false);
     setIsMocking(false);
     setAudioStatus("");
+    clearPlaybackQueue();
 
     if (silenceSourceRef.current) {
       try {
@@ -571,7 +665,61 @@ export default function App() {
   }
 
   // Alterna fala por toque/clique simples (100% compatível com TalkBack e VoiceOver)
+  // + suporte opcional a Push-to-Talk (segurar >= 350ms e soltar para enviar)
+  const beginSpeakingTurn = () => {
+    clearPlaybackQueue();
+    isMutedRef.current = false;
+    setIsMuted(false);
+    confirmMicrophone(true);
+    lastVoiceActivityRef.current = Date.now();
+    silenceFramesToSendRef.current = 6;
+    setAudioStatus("Ouvindo... Solte ou toque novamente no microfone para enviar");
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send("START");
+    }
+  };
+
+  const endSpeakingTurn = () => {
+    isMutedRef.current = true;
+    setIsMuted(true);
+    confirmMicrophone(false);
+    lastVoiceActivityRef.current = Date.now();
+    silenceFramesToSendRef.current = 6;
+    setAudioStatus("Enviado. Aguardando resposta ou toque/segure para falar novamente");
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send("END");
+    }
+  };
+
+  const handleMicPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    pttPressStartRef.current = Date.now();
+    pttSuppressClickRef.current = false;
+
+    if (isRecording && isMutedRef.current) {
+      beginSpeakingTurn();
+      pttSuppressClickRef.current = true;
+    }
+  };
+
+  const handleMicPointerUp = () => {
+    const startedAt = pttPressStartRef.current;
+    pttPressStartRef.current = null;
+    if (!startedAt) return;
+
+    const heldMs = Date.now() - startedAt;
+    if (heldMs >= 350 && isRecording && !isMutedRef.current) {
+      endSpeakingTurn();
+      pttSuppressClickRef.current = true;
+    }
+  };
+
   const handleMicToggle = () => {
+    if (pttSuppressClickRef.current) {
+      pttSuppressClickRef.current = false;
+      return;
+    }
+
     // No iOS/Safari, solicita permissão da bússola dentro do gesto do usuário
     const DeviceOrientationWithPerm = DeviceOrientationEvent as unknown as {
       requestPermission?: () => Promise<string>;
@@ -587,23 +735,9 @@ export default function App() {
     if (!isRecording) {
       startRecording();
     } else if (isMuted) {
-      setIsMuted(false);
-      confirmMicrophone(true);
-      lastVoiceActivityRef.current = Date.now();
-      silenceFramesToSendRef.current = 6;
-      setAudioStatus("Ouvindo... Toque novamente no microfone para enviar");
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send("START");
-      }
+      beginSpeakingTurn();
     } else {
-      setIsMuted(true);
-      confirmMicrophone(false);
-      lastVoiceActivityRef.current = Date.now();
-      silenceFramesToSendRef.current = 6;
-      setAudioStatus("Microfone pausado. Aguardando resposta ou toque para falar novamente");
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send("END");
-      }
+      endSpeakingTurn();
     }
   };
 
@@ -890,6 +1024,9 @@ export default function App() {
               type="button"
               className={`mic-button ${isListening ? 'recording' : ''} ${isRecording && isMuted ? 'muted' : ''}`}
               onClick={handleMicToggle}
+              onPointerDown={handleMicPointerDown}
+              onPointerUp={handleMicPointerUp}
+              onPointerCancel={handleMicPointerUp}
               aria-label={micAriaLabel}
               aria-pressed={isListening}
             >

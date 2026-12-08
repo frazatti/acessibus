@@ -1,4 +1,5 @@
 from google.adk.runners import Runner
+from google.adk.agents.run_config import RunConfig
 from google.adk.sessions import InMemorySessionService
 from google.adk.events import Event 
 from pydantic import BaseModel
@@ -317,21 +318,13 @@ async def process_audio_stream(
     queue = LiveRequestQueue()
     active_audio_sessions[sessionID] = queue
 
-    # Reconexão resiliente: se houver viagem ativa restaurada do SQLite, injeta contexto silencioso
+    # Estado da viagem ativa já fica restaurado em session.state (lido pelas tools sem disparar fala espontânea)
     if initial_state.get("target_lat") is not None and int(initial_state.get("alert_stage", 0)) < 2:
-        fase = "caminhando para embarque" if initial_state.get("trip_phase") == "boarding" else "em trânsito no ônibus"
-        linha_atual = initial_state.get("current_line") or "ônibus"
-        ponto_emb = initial_state.get("boarding_stop_name") or ""
-        ponto_desc = initial_state.get("target_stop_name") or "ponto de descida"
-        resumo_rec = (
-            f"[CONTEXTO DE RECONEXÃO] A conexão de áudio foi restabelecida durante uma viagem em andamento. "
-            f"Fase atual: {fase}. Linha: {linha_atual}. "
-            f"{f'Ponto de embarque: {ponto_emb}. ' if ponto_emb else ''}"
-            f"Ponto de descida: {ponto_desc}. "
-            f"Não fale sobre 'reconexão' nem repita a rota inteira sem o usuário pedir; apenas mantenha o acompanhamento ativo."
+        print(
+            f"[WS Reconexão] Estado de viagem restaurado para {sessionID}: "
+            f"{initial_state.get('target_stop_name')} (fase={initial_state.get('trip_phase', 'in_transit')})",
+            flush=True,
         )
-        queue.send_content(types.Content(role="user", parts=[types.Part(text=resumo_rec)]))
-        print(f"[WS Reconexão] Contexto de viagem restaurado para {sessionID}: {ponto_desc} ({fase})", flush=True)
 
     async def receive_from_ws():
         try:
@@ -380,13 +373,27 @@ async def process_audio_stream(
 
     async def send_to_ws():
         try:
+            # Desliga o VAD automático do Gemini Live: o modelo só escuta entre START e END (elimina fala espontânea por eco/ruído)
+            live_run_config = RunConfig(
+                realtime_input_config=types.RealtimeInputConfig(
+                    automatic_activity_detection=types.AutomaticActivityDetection(
+                        disabled=True,
+                    )
+                )
+            )
             # Iniciamos o loop do runner consumindo items da request queue
-            async for event in runner.run_live(user_id=userID, session_id=sessionID, live_request_queue=queue):
+            async for event in runner.run_live(
+                user_id=userID,
+                session_id=sessionID,
+                live_request_queue=queue,
+                run_config=live_run_config,
+            ):
+                if getattr(event, "interrupted", False):
+                    await websocket.send_text(json.dumps({"type": "INTERRUPTED"}))
                 if hasattr(event, "content") and event.content and event.content.parts:
                     for part in event.content.parts:
                         # Para Audio puro, o agent responde com inline_data.data
                         if part.inline_data:
-                            print(f"Recebendo resposta em ÁUDIO... ({len(part.inline_data.data)} bytes)")
                             await websocket.send_bytes(part.inline_data.data)
                         elif part.text:
                             print(f"Recebendo resposta em TEXTO: {part.text}")

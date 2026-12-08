@@ -6,7 +6,7 @@ interface Vec3 {
   z: number;
 }
 
-interface Shard {
+interface DebrisChunk {
   x: number;
   y: number;
   vx: number;
@@ -15,25 +15,39 @@ interface Shard {
   vrot: number;
   pts: Array<{ x: number; y: number }>;
   alpha: number;
-  tint: string;
+  fill: string;
+  stroke: string;
 }
 
-interface CrackLine {
-  pts: Array<{ x: number; y: number }>;
-}
-
-interface StrokePoint {
+interface FlyingElement {
+  el: HTMLElement;
+  origTransform: string;
+  origOpacity: string;
+  origTransition: string;
+  origWillChange: string;
   x: number;
   y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  rx: number;
+  ry: number;
+  rz: number;
+  vrx: number;
+  vry: number;
+  vrz: number;
 }
 
-interface StrokeMeta {
-  minX: number;
-  maxX: number;
-  minY: number;
-  maxY: number;
-  ts: number;
+interface SavedContainer {
+  el: HTMLElement;
+  origBg: string;
+  origBorder: string;
+  origShadow: string;
+  origTransition: string;
 }
+
+const LOGO_SELECTOR = '.auth-logo-horizontal, .header-logo, .auth-brand-logo-wrap, .logo-container';
 
 function playBusHorn(ctx: AudioContext, startOffset: number, duration: number) {
   const now = ctx.currentTime + startOffset;
@@ -48,7 +62,6 @@ function playBusHorn(ctx: AudioContext, startOffset: number, duration: number) {
   filter.frequency.setValueAtTime(980, now);
   filter.Q.setValueAtTime(2.2, now);
 
-  // Buzina dupla de ônibus urbano (dois tons graves levemente dissonantes)
   const freqs = [233.08, 293.66, 466.16];
   const types: OscillatorType[] = ['sawtooth', 'sawtooth', 'triangle'];
   const gains = [0.5, 0.45, 0.18];
@@ -69,116 +82,91 @@ function playBusHorn(ctx: AudioContext, startOffset: number, duration: number) {
   master.connect(ctx.destination);
 }
 
-function playGlassCrash(ctx: AudioContext) {
+function playTabletSmash(ctx: AudioContext) {
   const now = ctx.currentTime;
-  const duration = 0.42;
+  const duration = 0.48;
   const bufferSize = Math.floor(ctx.sampleRate * duration);
   const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
   const data = buffer.getChannelData(0);
   for (let i = 0; i < bufferSize; i++) {
-    const env = Math.pow(1 - i / bufferSize, 2.2);
+    const env = Math.pow(1 - i / bufferSize, 1.9);
     data[i] = (Math.random() * 2 - 1) * env;
   }
 
   const noise = ctx.createBufferSource();
   noise.buffer = buffer;
 
-  const hp = ctx.createBiquadFilter();
-  hp.type = 'bandpass';
-  hp.frequency.setValueAtTime(2600, now);
-  hp.Q.setValueAtTime(0.8, now);
+  const bp = ctx.createBiquadFilter();
+  bp.type = 'bandpass';
+  bp.frequency.setValueAtTime(1150, now);
+  bp.Q.setValueAtTime(0.7, now);
 
   const gain = ctx.createGain();
-  gain.gain.setValueAtTime(0.32, now);
+  gain.gain.setValueAtTime(0.36, now);
   gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
 
-  noise.connect(hp);
-  hp.connect(gain);
+  noise.connect(bp);
+  bp.connect(gain);
   gain.connect(ctx.destination);
   noise.start(now);
 
-  // Grave do impacto (thud)
   const thud = ctx.createOscillator();
   const thudGain = ctx.createGain();
   thud.type = 'sine';
-  thud.frequency.setValueAtTime(110, now);
-  thud.frequency.exponentialRampToValueAtTime(34, now + 0.22);
-  thudGain.gain.setValueAtTime(0.38, now);
-  thudGain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+  thud.frequency.setValueAtTime(125, now);
+  thud.frequency.exponentialRampToValueAtTime(30, now + 0.28);
+  thudGain.gain.setValueAtTime(0.45, now);
+  thudGain.gain.exponentialRampToValueAtTime(0.001, now + 0.30);
   thud.connect(thudGain);
   thudGain.connect(ctx.destination);
   thud.start(now);
-  thud.stop(now + 0.25);
+  thud.stop(now + 0.32);
 }
 
-function isStrokeOne(pts: StrokePoint[]): StrokeMeta | null {
-  if (pts.length < 4) return null;
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  for (const p of pts) {
-    if (p.x < minX) minX = p.x;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.y > maxY) maxY = p.y;
-  }
-  const h = maxY - minY;
-  const w = maxX - minX;
-  const dy = pts[pts.length - 1].y - pts[0].y;
-  if (h < 50 || dy < 40) return null;
-  if (w > h * 0.72) return null;
-  return { minX, maxX, minY, maxY, ts: Date.now() };
-}
+function collectShatterTargets(): { elements: HTMLElement[]; containers: HTMLElement[] } {
+  const root = document.querySelector('.app-container, .auth-shell');
+  if (!root) return { elements: [], containers: [] };
 
-function isStrokeThree(pts: StrokePoint[], s1: StrokeMeta): boolean {
-  if (pts.length < 10) return false;
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  for (const p of pts) {
-    if (p.x < minX) minX = p.x;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.y > maxY) maxY = p.y;
-  }
-  const h = maxY - minY;
-  const w = maxX - minX;
-  const dy = pts[pts.length - 1].y - pts[0].y;
-  const centerX = (minX + maxX) / 2;
+  const selectors = [
+    '.auth-brand-copy > *',
+    '.login-header > *',
+    '.login-form > *',
+    '.auth-card > *',
+    '.header > *',
+    '.voice-intro > *',
+    '.mic-button',
+    '.visualizer',
+    '.end-call-btn',
+    '.status-text',
+    '.bottom-nav > *',
+    '.chat-messages > *',
+    '.chat-input-form > *',
+    '.app-version',
+  ];
 
-  // Deve estar à direita do "1" e ter altura/largura compatíveis
-  if (centerX < s1.minX + 10) return false;
-  if (h < 45 || w < 18 || dy < 30) return false;
-
-  // Conta inversões horizontais significativas (curva de cima + curva de baixo do "3")
-  const threshold = Math.max(8, w * 0.14);
-  let dir = 0; // 1 = direita, -1 = esquerda
-  let anchorX = pts[0].x;
-  let reversals = 0;
-
-  for (let i = 1; i < pts.length; i++) {
-    const dx = pts[i].x - anchorX;
-    if (dir === 0) {
-      if (Math.abs(dx) >= threshold) {
-        dir = dx > 0 ? 1 : -1;
-        anchorX = pts[i].x;
-      }
-    } else if (dir === 1) {
-      if (pts[i].x > anchorX) {
-        anchorX = pts[i].x;
-      } else if (anchorX - pts[i].x >= threshold) {
-        reversals++;
-        dir = -1;
-        anchorX = pts[i].x;
-      }
-    } else {
-      if (pts[i].x < anchorX) {
-        anchorX = pts[i].x;
-      } else if (pts[i].x - anchorX >= threshold) {
-        reversals++;
-        dir = 1;
-        anchorX = pts[i].x;
-      }
-    }
+  const found: HTMLElement[] = [];
+  for (const sel of selectors) {
+    root.querySelectorAll<HTMLElement>(sel).forEach((el) => {
+      if (!found.includes(el)) found.push(el);
+    });
   }
 
-  return reversals >= 2;
+  const nonNested = found.filter((el) => {
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 4 || rect.height < 4) return false;
+    return !found.some((other) => other !== el && other.contains(el));
+  });
+
+  if (nonNested.length === 0) {
+    root.querySelectorAll<HTMLElement>(':scope > *').forEach((el) => nonNested.push(el));
+  }
+
+  const containers: HTMLElement[] = [];
+  root.querySelectorAll<HTMLElement>('.login-card, .auth-card, .header, .bottom-nav').forEach((c) => {
+    if (!nonNested.includes(c)) containers.push(c);
+  });
+
+  return { elements: nonNested, containers };
 }
 
 export default function BusEasterEgg() {
@@ -188,14 +176,16 @@ export default function BusEasterEgg() {
   const overLogoRef = useRef(false);
   const keyBufRef = useRef('');
   const lastKeyTsRef = useRef(0);
-  const strokePtsRef = useRef<StrokePoint[]>([]);
-  const firstStrokeRef = useRef<StrokeMeta | null>(null);
+  const logoTapCountRef = useRef(0);
+  const lastLogoTapTsRef = useRef(0);
 
   useEffect(() => {
     activeRef.current = active;
   }, [active]);
 
-  // Gatilhos: Desktop (hover na logo + 1313) e Celular (desenhar "13" passivamente)
+  // Gatilhos:
+  // - Desktop: mouse sobre a logo + digitar "1313"
+  // - Mobile (e Desktop): 13 toques seguidos na logo AcessiBus (intervalo máx. 1,2 s entre toques)
   useEffect(() => {
     const trigger = () => {
       if (activeRef.current) return;
@@ -215,9 +205,27 @@ export default function BusEasterEgg() {
       setActive(true);
     };
 
+    const isInsideLogo = (target: EventTarget | null): boolean => {
+      return target instanceof Element && Boolean(target.closest(LOGO_SELECTOR));
+    };
+
     const handlePointerMove = (e: PointerEvent) => {
-      const target = e.target as HTMLElement | null;
-      overLogoRef.current = Boolean(target?.closest('.header-logo'));
+      overLogoRef.current = isInsideLogo(e.target);
+    };
+
+    const handlePointerDown = (e: PointerEvent) => {
+      if (!isInsideLogo(e.target)) return;
+      overLogoRef.current = true;
+      const now = Date.now();
+      if (now - lastLogoTapTsRef.current > 1200) {
+        logoTapCountRef.current = 0;
+      }
+      lastLogoTapTsRef.current = now;
+      logoTapCountRef.current += 1;
+      if (logoTapCountRef.current >= 13) {
+        logoTapCountRef.current = 0;
+        trigger();
+      }
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -238,62 +246,18 @@ export default function BusEasterEgg() {
       }
     };
 
-    const handleTouchStart = (e: TouchEvent) => {
-      if (e.touches.length !== 1) {
-        strokePtsRef.current = [];
-        return;
-      }
-      const t = e.touches[0];
-      strokePtsRef.current = [{ x: t.clientX, y: t.clientY }];
-    };
-
-    const handleTouchMove = (e: TouchEvent) => {
-      if (e.touches.length !== 1 || strokePtsRef.current.length === 0) return;
-      const t = e.touches[0];
-      const last = strokePtsRef.current[strokePtsRef.current.length - 1];
-      if (Math.hypot(t.clientX - last.x, t.clientY - last.y) >= 4) {
-        strokePtsRef.current.push({ x: t.clientX, y: t.clientY });
-      }
-    };
-
-    const handleTouchEnd = () => {
-      const pts = strokePtsRef.current;
-      strokePtsRef.current = [];
-      if (pts.length < 4) return;
-
-      const now = Date.now();
-      const prev = firstStrokeRef.current;
-
-      if (prev && now - prev.ts <= 3200 && isStrokeThree(pts, prev)) {
-        firstStrokeRef.current = null;
-        trigger();
-        return;
-      }
-
-      const s1 = isStrokeOne(pts);
-      if (s1) {
-        firstStrokeRef.current = s1;
-      } else if (prev && now - prev.ts > 3200) {
-        firstStrokeRef.current = null;
-      }
-    };
-
     window.addEventListener('pointermove', handlePointerMove, { passive: true });
+    window.addEventListener('pointerdown', handlePointerDown, { passive: true });
     window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('touchstart', handleTouchStart, { passive: true });
-    window.addEventListener('touchmove', handleTouchMove, { passive: true });
-    window.addEventListener('touchend', handleTouchEnd, { passive: true });
 
     return () => {
       window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('touchstart', handleTouchStart);
-      window.removeEventListener('touchmove', handleTouchMove);
-      window.removeEventListener('touchend', handleTouchEnd);
     };
   }, []);
 
-  // Animação 3D Canvas (ônibus acelerando -> impacto + tela despedaçando -> 2 buzinadas -> saída de cena)
+  // Animação 3D Canvas + Explosão física dos elementos reais da interface
   useEffect(() => {
     if (!active) return;
     const canvas = canvasRef.current;
@@ -322,66 +286,151 @@ export default function BusEasterEgg() {
       audioCtx = null;
     }
 
-    const IMPACT_T = 1.15;
-    const HONK1_T = 1.82;
-    const HONK2_T = 2.40;
+    const IMPACT_T = 1.12;
+    const HONK1_T = 1.85;
+    const HONK2_T = 2.42;
     const EXIT_T = 3.15;
-    const END_T = 5.05;
+    const REASSEMBLE_T = 4.35;
+    const END_T = 5.25;
 
     let impacted = false;
     let honk1Played = false;
     let honk2Played = false;
-    const shards: Shard[] = [];
-    const cracks: CrackLine[] = [];
+    let reassembling = false;
+    const debris: DebrisChunk[] = [];
+    const flyingEls: FlyingElement[] = [];
+    const savedContainers: SavedContainer[] = [];
     const rootEl = document.getElementById('root');
+    const prevBodyOverflow = document.body.style.overflow;
 
-    const spawnShatter = (cx: number, cy: number) => {
-      // Teia radial de rachaduras no vidro
-      const rays = 16;
-      for (let i = 0; i < rays; i++) {
-        const baseAngle = (i / rays) * Math.PI * 2 + (Math.random() - 0.5) * 0.2;
-        const pts: Array<{ x: number; y: number }> = [{ x: cx, y: cy }];
-        let r = 0;
-        let a = baseAngle;
-        const maxR = Math.hypot(W, H) * (0.45 + Math.random() * 0.35);
-        while (r < maxR) {
-          r += 35 + Math.random() * 65;
-          a += (Math.random() - 0.5) * 0.22;
-          pts.push({ x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r });
-        }
-        cracks.push({ pts });
+    const restoreAllDom = () => {
+      document.body.style.overflow = prevBodyOverflow;
+      if (rootEl) rootEl.style.transform = '';
+      for (const f of flyingEls) {
+        f.el.style.transition = f.origTransition;
+        f.el.style.transform = f.origTransform;
+        f.el.style.opacity = f.origOpacity;
+        f.el.style.willChange = f.origWillChange;
       }
-
-      // Cacos de vidro poligonais que estilhaçam e caem com gravidade
-      for (let i = 0; i < 58; i++) {
-        const ang = Math.random() * Math.PI * 2;
-        const dist = Math.random() * Math.min(W, H) * 0.38;
-        const sx = cx + Math.cos(ang) * dist;
-        const sy = cy + Math.sin(ang) * dist;
-        const size = 14 + Math.random() * 34;
-        const sides = Math.random() > 0.45 ? 3 : 4;
-        const poly: Array<{ x: number; y: number }> = [];
-        for (let s = 0; s < sides; s++) {
-          const pa = (s / sides) * Math.PI * 2 + Math.random() * 0.6;
-          const pr = size * (0.55 + Math.random() * 0.6);
-          poly.push({ x: Math.cos(pa) * pr, y: Math.sin(pa) * pr });
-        }
-        const speed = 120 + Math.random() * 440;
-        shards.push({
-          x: sx,
-          y: sy,
-          vx: Math.cos(ang) * speed + (Math.random() - 0.5) * 140,
-          vy: Math.sin(ang) * speed - 180 - Math.random() * 180,
-          rot: Math.random() * Math.PI * 2,
-          vrot: (Math.random() - 0.5) * 11,
-          pts: poly,
-          alpha: 0.78 + Math.random() * 0.22,
-          tint: Math.random() > 0.4 ? 'rgba(215, 240, 255,' : 'rgba(255, 255, 255,',
-        });
+      for (const c of savedContainers) {
+        c.el.style.transition = c.origTransition;
+        c.el.style.background = c.origBg;
+        c.el.style.borderColor = c.origBorder;
+        c.el.style.boxShadow = c.origShadow;
       }
     };
 
-    // Projeção 3D em perspectiva (eixos: +X direita, +Y cima, +Z profundidade)
+    const explodeInterface = (cx: number, cy: number) => {
+      document.body.style.overflow = 'hidden';
+      const { elements, containers } = collectShatterTargets();
+
+      for (const c of containers) {
+        const cs = window.getComputedStyle(c);
+        const rect = c.getBoundingClientRect();
+        const cardFill = cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)'
+          ? cs.backgroundColor
+          : '#1e293b';
+        const cardBorder = cs.borderColor || '#38bdf8';
+
+        savedContainers.push({
+          el: c,
+          origBg: c.style.background,
+          origBorder: c.style.borderColor,
+          origShadow: c.style.boxShadow,
+          origTransition: c.style.transition,
+        });
+        c.style.transition = 'none';
+        c.style.background = 'transparent';
+        c.style.borderColor = 'transparent';
+        c.style.boxShadow = 'none';
+
+        const pieces = 24;
+        for (let i = 0; i < pieces; i++) {
+          const sx = rect.left + Math.random() * rect.width;
+          const sy = rect.top + Math.random() * rect.height;
+          const dx = sx - cx;
+          const dy = sy - cy;
+          const dist = Math.max(20, Math.hypot(dx, dy));
+          const ux = dx / dist;
+          const uy = dy / dist;
+          const size = 18 + Math.random() * 40;
+          const sides = 4 + Math.floor(Math.random() * 2);
+          const poly: Array<{ x: number; y: number }> = [];
+          for (let s = 0; s < sides; s++) {
+            const pa = (s / sides) * Math.PI * 2 + (Math.random() - 0.5) * 0.5;
+            const pr = size * (0.55 + Math.random() * 0.55);
+            poly.push({ x: Math.cos(pa) * pr, y: Math.sin(pa) * pr });
+          }
+          const blast = 360 + Math.random() * 680;
+          debris.push({
+            x: sx,
+            y: sy,
+            vx: ux * blast + (Math.random() - 0.5) * 260,
+            vy: uy * blast - 260 - Math.random() * 260,
+            rot: Math.random() * Math.PI * 2,
+            vrot: (Math.random() - 0.5) * 14,
+            pts: poly,
+            alpha: 1,
+            fill: cardFill,
+            stroke: cardBorder,
+          });
+        }
+      }
+
+      for (const el of elements) {
+        const rect = el.getBoundingClientRect();
+        const ex = rect.left + rect.width * 0.5;
+        const ey = rect.top + rect.height * 0.5;
+        let dx = ex - cx;
+        let dy = ey - cy;
+        if (Math.hypot(dx, dy) < 25) {
+          const randAng = Math.random() * Math.PI * 2;
+          dx = Math.cos(randAng) * 50;
+          dy = Math.sin(randAng) * 50;
+        }
+        const dist = Math.hypot(dx, dy);
+        const ux = dx / dist;
+        const uy = dy / dist;
+        const speed = 520 + Math.random() * 640;
+
+        flyingEls.push({
+          el,
+          origTransform: el.style.transform,
+          origOpacity: el.style.opacity,
+          origTransition: el.style.transition,
+          origWillChange: el.style.willChange,
+          x: 0,
+          y: 0,
+          z: 0,
+          vx: ux * speed + (Math.random() - 0.5) * 260,
+          vy: uy * speed - 280 - Math.random() * 240,
+          vz: 120 + Math.random() * 280,
+          rx: 0,
+          ry: 0,
+          rz: 0,
+          vrx: (Math.random() - 0.5) * 520,
+          vry: (Math.random() - 0.5) * 520,
+          vrz: (Math.random() - 0.5) * 440,
+        });
+        el.style.transition = 'none';
+        el.style.willChange = 'transform, opacity';
+      }
+    };
+
+    const startReassembly = () => {
+      for (const f of flyingEls) {
+        f.el.style.transition = 'transform 0.78s cubic-bezier(0.22, 1.28, 0.36, 1), opacity 0.55s ease-out';
+        f.el.style.transform = f.origTransform || 'none';
+        f.el.style.opacity = f.origOpacity || '1';
+      }
+      for (const c of savedContainers) {
+        c.el.style.transition = 'background 0.6s ease, border-color 0.6s ease, box-shadow 0.6s ease';
+        c.el.style.background = c.origBg;
+        c.el.style.borderColor = c.origBorder;
+        c.el.style.boxShadow = c.origShadow;
+      }
+    };
+
     const project = (p: Vec3, fov: number): { x: number; y: number; scale: number } | null => {
       if (p.z <= 0.3) return null;
       const scale = fov / p.z;
@@ -393,12 +442,10 @@ export default function BusEasterEgg() {
     };
 
     const transformPt = (p: Vec3, pos: Vec3, yaw: number, pitch: number): Vec3 => {
-      // Rotação em X (pitch)
       const cp = Math.cos(pitch);
       const sp = Math.sin(pitch);
       const y1 = p.y * cp - p.z * sp;
       const z1 = p.y * sp + p.z * cp;
-      // Rotação em Y (yaw)
       const cy = Math.cos(yaw);
       const sy = Math.sin(yaw);
       const x2 = p.x * cy + z1 * sy;
@@ -408,9 +455,9 @@ export default function BusEasterEgg() {
 
     const drawBus3D = (pos: Vec3, yaw: number, pitch: number, honking: boolean) => {
       const fov = Math.min(W, H) * 1.05;
-      const bw = 1.35; // meia largura
-      const bh = 1.48; // meia altura
-      const bl = 3.1;  // meio comprimento
+      const bw = 1.35;
+      const bh = 1.48;
+      const bl = 3.1;
 
       const faces: Array<{ pts: Vec3[]; color: string; stroke?: string; glow?: boolean }> = [];
 
@@ -428,8 +475,7 @@ export default function BusEasterEgg() {
         });
       };
 
-      // Corpo principal do ônibus (azul AcessiBus + teto branco)
-      // Frente (z = -bl, virada para a câmera)
+      // Frente
       addQuad(
         { x: -bw, y: -bh, z: -bl },
         { x: bw, y: -bh, z: -bl },
@@ -438,7 +484,6 @@ export default function BusEasterEgg() {
         '#1d4ed8',
         '#0f172a'
       );
-      // Faixa amarela frontal (acessibilidade / ônibus urbano)
       addQuad(
         { x: -bw, y: -0.45, z: -bl - 0.01 },
         { x: bw, y: -0.45, z: -bl - 0.01 },
@@ -446,7 +491,6 @@ export default function BusEasterEgg() {
         { x: -bw, y: -0.18, z: -bl - 0.01 },
         '#facc15'
       );
-      // Para-choque frontal escuro
       addQuad(
         { x: -bw - 0.04, y: -bh - 0.05, z: -bl - 0.06 },
         { x: bw + 0.04, y: -bh - 0.05, z: -bl - 0.06 },
@@ -455,7 +499,6 @@ export default function BusEasterEgg() {
         '#1e293b',
         '#0f172a'
       );
-      // Para-brisa panorâmico escuro com reflexo
       addQuad(
         { x: -bw + 0.14, y: -0.05, z: -bl - 0.02 },
         { x: bw - 0.14, y: -0.05, z: -bl - 0.02 },
@@ -464,7 +507,6 @@ export default function BusEasterEgg() {
         '#0f172a',
         '#38bdf8'
       );
-      // Reflexo diagonal no para-brisa
       addQuad(
         { x: -bw + 0.25, y: 0.05, z: -bl - 0.025 },
         { x: -bw + 0.65, y: 0.05, z: -bl - 0.025 },
@@ -472,7 +514,6 @@ export default function BusEasterEgg() {
         { x: -0.25, y: bh - 0.48, z: -bl - 0.025 },
         'rgba(186, 230, 253, 0.25)'
       );
-      // Letreiro digital LED "1313" no topo frontal
       addQuad(
         { x: -0.82, y: bh - 0.36, z: -bl - 0.025 },
         { x: 0.82, y: bh - 0.36, z: -bl - 0.025 },
@@ -482,7 +523,6 @@ export default function BusEasterEgg() {
         '#334155'
       );
 
-      // Faróis frontais (brilham forte quando buzina!)
       const hlColor = honking ? '#fef08a' : '#fde047';
       addQuad(
         { x: -bw + 0.15, y: -bh + 0.44, z: -bl - 0.03 },
@@ -503,7 +543,7 @@ export default function BusEasterEgg() {
         true
       );
 
-      // Lateral esquerda (x = -bw)
+      // Lateral esquerda
       addQuad(
         { x: -bw, y: -bh, z: bl },
         { x: -bw, y: -bh, z: -bl },
@@ -512,7 +552,6 @@ export default function BusEasterEgg() {
         '#1e40af',
         '#0f172a'
       );
-      // Janelas laterais esquerda
       addQuad(
         { x: -bw - 0.01, y: 0.0, z: bl - 0.35 },
         { x: -bw - 0.01, y: 0.0, z: -bl + 0.35 },
@@ -521,7 +560,6 @@ export default function BusEasterEgg() {
         '#0f172a',
         '#38bdf8'
       );
-      // Faixa amarela lateral esquerda
       addQuad(
         { x: -bw - 0.01, y: -0.45, z: bl },
         { x: -bw - 0.01, y: -0.45, z: -bl },
@@ -530,7 +568,7 @@ export default function BusEasterEgg() {
         '#eab308'
       );
 
-      // Lateral direita (x = +bw)
+      // Lateral direita
       addQuad(
         { x: bw, y: -bh, z: -bl },
         { x: bw, y: -bh, z: bl },
@@ -539,7 +577,6 @@ export default function BusEasterEgg() {
         '#2563eb',
         '#0f172a'
       );
-      // Janelas laterais direita
       addQuad(
         { x: bw + 0.01, y: 0.0, z: -bl + 0.35 },
         { x: bw + 0.01, y: 0.0, z: bl - 0.35 },
@@ -548,7 +585,6 @@ export default function BusEasterEgg() {
         '#0f172a',
         '#38bdf8'
       );
-      // Faixa amarela lateral direita
       addQuad(
         { x: bw + 0.01, y: -0.45, z: -bl },
         { x: bw + 0.01, y: -0.45, z: bl },
@@ -557,7 +593,7 @@ export default function BusEasterEgg() {
         '#facc15'
       );
 
-      // Teto branco + unidade de ar-condicionado
+      // Teto + ar-condicionado
       addQuad(
         { x: -bw, y: bh, z: -bl },
         { x: bw, y: bh, z: -bl },
@@ -575,7 +611,7 @@ export default function BusEasterEgg() {
         '#cbd5e1'
       );
 
-      // Retrovisores laterais
+      // Retrovisores
       addQuad(
         { x: -bw - 0.32, y: 0.35, z: -bl - 0.1 },
         { x: -bw - 0.08, y: 0.35, z: -bl - 0.1 },
@@ -593,7 +629,7 @@ export default function BusEasterEgg() {
         '#64748b'
       );
 
-      // Rodas frontais (escuro abaixo do chassi)
+      // Rodas frontais
       for (const side of [-1, 1]) {
         const rx = side * (bw - 0.16);
         addQuad(
@@ -605,18 +641,16 @@ export default function BusEasterEgg() {
         );
       }
 
-      // Painter's algorithm: ordena polígonos de trás para frente pelo Z médio
       faces.sort((f1, f2) => {
         const z1 = (f1.pts[0].z + f1.pts[1].z + f1.pts[2].z + f1.pts[3].z) * 0.25;
         const z2 = (f2.pts[0].z + f2.pts[1].z + f2.pts[2].z + f2.pts[3].z) * 0.25;
         return z2 - z1;
       });
 
-      // Sombra no chão
       const shadowCenter = project(transformPt({ x: 0, y: -bh - 0.35, z: 0 }, pos, yaw, 0), fov);
       if (shadowCenter) {
         ctx2d.save();
-        ctx2d.fillStyle = 'rgba(0, 0, 0, 0.36)';
+        ctx2d.fillStyle = 'rgba(0, 0, 0, 0.38)';
         ctx2d.beginPath();
         ctx2d.ellipse(
           shadowCenter.x,
@@ -655,7 +689,6 @@ export default function BusEasterEgg() {
         ctx2d.restore();
       }
 
-      // Texto LED "1313 ACESSIBUS" projetado no letreiro frontal
       const ledCenter = project(transformPt({ x: 0, y: bh - 0.22, z: -bl - 0.04 }, pos, yaw, pitch), fov);
       if (ledCenter && ledCenter.scale > 18) {
         ctx2d.save();
@@ -669,7 +702,6 @@ export default function BusEasterEgg() {
         ctx2d.restore();
       }
 
-      // Ondas sonoras visuais durante as buzinadas
       if (honking) {
         const hornOrigin = project(transformPt({ x: 0, y: -0.35, z: -bl - 0.1 }, pos, yaw, pitch), fov);
         if (hornOrigin) {
@@ -700,29 +732,26 @@ export default function BusEasterEgg() {
 
       ctx2d.clearRect(0, 0, W, H);
 
-      // Calcula posição/rotação 3D do ônibus por fase
       let pos: Vec3 = { x: 0, y: 0, z: 34 };
       let yaw = -0.14;
       let pitch = 0;
 
       if (t < IMPACT_T) {
-        // Fase 1: Aproximação acelerada vindo do fundo
         const p = t / IMPACT_T;
-        const eased = p * p * p; // aceleração dramática
+        const eased = p * p * p;
         pos = {
           x: -2.2 * (1 - eased),
           y: Math.sin(t * 26) * 0.04,
-          z: 36 - eased * 30.2, // termina em z = 5.8 (frente do ônibus em z = 2.7)
+          z: 36 - eased * 30.2,
         };
         yaw = -0.16 * (1 - eased);
         pitch = -0.02;
       } else if (t < EXIT_T) {
-        // Fase 2 & 3: Impacto + freada + 2 buzinadas
         const sinceImpact = t - IMPACT_T;
         if (!impacted) {
           impacted = true;
-          spawnShatter(W * 0.5, H * 0.52);
-          if (audioCtx) playGlassCrash(audioCtx);
+          explodeInterface(W * 0.5, H * 0.5);
+          if (audioCtx) playTabletSmash(audioCtx);
         }
         if (t >= HONK1_T && !honk1Played) {
           honk1Played = true;
@@ -733,7 +762,6 @@ export default function BusEasterEgg() {
           if (audioCtx) playBusHorn(audioCtx, 0, 0.42);
         }
 
-        // Oscilação amortecida da suspensão após a freada brusca
         const recoil = Math.exp(-sinceImpact * 5.2) * Math.sin(sinceImpact * 18);
         pos = {
           x: 0,
@@ -743,10 +771,9 @@ export default function BusEasterEgg() {
         yaw = 0;
         pitch = recoil * 0.09;
 
-        // Screen shake no #root nos primeiros 0.42s após o impacto
         if (rootEl) {
-          if (sinceImpact < 0.42) {
-            const amp = (1 - sinceImpact / 0.42) * 14;
+          if (sinceImpact < 0.35) {
+            const amp = (1 - sinceImpact / 0.35) * 14;
             const sx = (Math.random() - 0.5) * amp * 2;
             const sy = (Math.random() - 0.5) * amp * 2;
             rootEl.style.transform = `translate(${sx.toFixed(1)}px, ${sy.toFixed(1)}px)`;
@@ -755,86 +782,84 @@ export default function BusEasterEgg() {
           }
         }
       } else {
-        // Fase 4: Ré leve + vira e sai acelerando para a direita
         if (rootEl) rootEl.style.transform = '';
-        const p = Math.min(1, (t - EXIT_T) / (END_T - EXIT_T));
+        if (t >= REASSEMBLE_T && !reassembling) {
+          reassembling = true;
+          startReassembly();
+        }
+        const p = Math.min(1, (t - EXIT_T) / (REASSEMBLE_T - EXIT_T + 0.35));
         const eased = p * p;
         pos = {
-          x: eased * 24,
+          x: eased * 26,
           y: Math.sin(t * 22) * 0.03,
           z: 6.5 + eased * 18,
         };
-        yaw = Math.min(1.05, p * 1.4);
+        yaw = Math.min(1.08, p * 1.45);
         pitch = -0.02 * Math.sin(p * Math.PI);
+      }
+
+      if (impacted && !reassembling) {
+        const sinceImpact = t - IMPACT_T;
+        for (const f of flyingEls) {
+          f.vy += 1550 * dt;
+          f.x += f.vx * dt;
+          f.y += f.vy * dt;
+          f.z += f.vz * dt;
+          f.rx += f.vrx * dt;
+          f.ry += f.vry * dt;
+          f.rz += f.vrz * dt;
+          const fade = Math.max(0, 1 - Math.max(0, sinceImpact - 0.75) * 1.1);
+          f.el.style.transform = `perspective(900px) translate3d(${f.x.toFixed(1)}px, ${f.y.toFixed(1)}px, ${f.z.toFixed(1)}px) rotateX(${f.rx.toFixed(1)}deg) rotateY(${f.ry.toFixed(1)}deg) rotateZ(${f.rz.toFixed(1)}deg)`;
+          f.el.style.opacity = fade.toFixed(2);
+        }
       }
 
       const honking =
         (t >= HONK1_T && t <= HONK1_T + 0.36) ||
         (t >= HONK2_T && t <= HONK2_T + 0.44);
 
-      // Desenha o ônibus 3D
-      drawBus3D(pos, yaw, pitch, honking);
-
-      // Desenha rachaduras no vidro + cacos despedaçando
       if (impacted) {
         const sinceImpact = t - IMPACT_T;
-        const crackAlpha = t < EXIT_T ? 0.85 : Math.max(0, 0.85 * (1 - (t - EXIT_T) / 1.4));
-
-        // Flash branco imediato do impacto
-        if (sinceImpact < 0.16) {
+        if (sinceImpact < 0.14) {
           ctx2d.save();
-          ctx2d.fillStyle = `rgba(255, 255, 255, ${(1 - sinceImpact / 0.16) * 0.72})`;
+          ctx2d.fillStyle = `rgba(255, 255, 255, ${(1 - sinceImpact / 0.14) * 0.65})`;
           ctx2d.fillRect(0, 0, W, H);
           ctx2d.restore();
         }
 
-        // Rachaduras radiais
-        if (crackAlpha > 0.01) {
-          ctx2d.save();
-          ctx2d.strokeStyle = `rgba(226, 244, 255, ${crackAlpha})`;
-          ctx2d.shadowColor = 'rgba(15, 23, 42, 0.8)';
-          ctx2d.shadowBlur = 4;
-          ctx2d.lineWidth = 2;
-          for (const line of cracks) {
-            ctx2d.beginPath();
-            ctx2d.moveTo(line.pts[0].x, line.pts[0].y);
-            for (let i = 1; i < line.pts.length; i++) {
-              ctx2d.lineTo(line.pts[i].x, line.pts[i].y);
-            }
-            ctx2d.stroke();
-          }
-          ctx2d.restore();
-        }
-
-        // Cacos caindo com gravidade
-        for (const s of shards) {
-          s.vy += 980 * dt;
-          s.x += s.vx * dt;
-          s.y += s.vy * dt;
-          s.rot += s.vrot * dt;
-          s.alpha = Math.max(0, s.alpha - dt * 0.34);
-          if (s.alpha <= 0.01) continue;
+        for (const d of debris) {
+          d.vy += 1450 * dt;
+          d.x += d.vx * dt;
+          d.y += d.vy * dt;
+          d.rot += d.vrot * dt;
+          d.alpha = Math.max(0, d.alpha - dt * 0.45);
+          if (d.alpha <= 0.01) continue;
 
           ctx2d.save();
-          ctx2d.translate(s.x, s.y);
-          ctx2d.rotate(s.rot);
+          ctx2d.globalAlpha = d.alpha;
+          ctx2d.translate(d.x, d.y);
+          ctx2d.rotate(d.rot);
           ctx2d.beginPath();
-          ctx2d.moveTo(s.pts[0].x, s.pts[0].y);
-          for (let i = 1; i < s.pts.length; i++) ctx2d.lineTo(s.pts[i].x, s.pts[i].y);
+          ctx2d.moveTo(d.pts[0].x, d.pts[0].y);
+          for (let i = 1; i < d.pts.length; i++) ctx2d.lineTo(d.pts[i].x, d.pts[i].y);
           ctx2d.closePath();
-          ctx2d.fillStyle = `${s.tint}${(s.alpha * 0.55).toFixed(2)})`;
+          ctx2d.fillStyle = d.fill;
           ctx2d.fill();
-          ctx2d.strokeStyle = `rgba(255, 255, 255, ${(s.alpha * 0.9).toFixed(2)})`;
-          ctx2d.lineWidth = 1.4;
+          ctx2d.strokeStyle = d.stroke;
+          ctx2d.lineWidth = 2;
           ctx2d.stroke();
           ctx2d.restore();
         }
       }
 
+      if (t < REASSEMBLE_T + 0.4) {
+        drawBus3D(pos, yaw, pitch, honking);
+      }
+
       if (t < END_T) {
         rafId = requestAnimationFrame(frame);
       } else {
-        if (rootEl) rootEl.style.transform = '';
+        restoreAllDom();
         setActive(false);
       }
     };
@@ -844,7 +869,7 @@ export default function BusEasterEgg() {
     return () => {
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', resize);
-      if (rootEl) rootEl.style.transform = '';
+      restoreAllDom();
       if (audioCtx) audioCtx.close().catch(() => {});
     };
   }, [active]);

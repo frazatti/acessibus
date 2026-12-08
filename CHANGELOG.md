@@ -4,6 +4,19 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.7.4] - 2026-12-08
+
+### Fixed
+- **Áudio de voz no celular (picotes, sobreposição, eco e fala espontânea):**
+  - **VAD automático desabilitado no Gemini Live (`AutomaticActivityDetection(disabled=True)` em `runner.py`):** o modelo agora só escuta estritamente entre `START` e `END`, eliminando respostas disparadas por eco ou ruído de ônibus.
+  - **Push-to-Talk híbrido + Half-Duplex no botão de microfone (`App.tsx`):** mantém o toque curto (`onClick`, 100% compatível com TalkBack/VoiceOver), adiciona segurar e soltar (`>= 350 ms`) para envio rápido e muta o microfone automaticamente assim que o assistente começa a responder.
+  - **Filtro de faixa vocal (`120 Hz – 3800 Hz`) via `BiquadFilterNode`** + `echoCancellation`, `noiseSuppression` e `autoGainControl` nativos + *noise gate* contra ronco de motor e vento.
+  - `ws.binaryType = 'arraybuffer'`, `AudioContext` na taxa nativa do celular, *jitter buffer* de `120 ms` e cancelamento imediato de buffers antigos ao interromper (`{"type": "INTERRUPTED"}`).
+  - Removida injeção automática de `Content(role="user")` na abertura do WebSocket em `runner.py`.
+
+### Changed
+- Ajustes internos de renderização gráfica no frontend e atualização do build de produção.
+
 ## [1.7.3] - 2026-12-08
 
 ### Alterado
