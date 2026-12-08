@@ -4,6 +4,16 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.6.0] - 2026-12-08
+
+### Added
+- **Alerta de chegada no ponto de embarque (`boarding` → `in_transit`)** em `/update-position`: avisa quando o passageiro chega a até 35 m do ponto de embarque e detecta automaticamente a entrada no ônibus para iniciar o monitoramento da descida.
+- **Telemetria anonimizada de tempo real de viagem (`transit_telemetry` no SQLite, LGPD-safe):** registra tempos reais de trechos sem `user_id`/`session_id`/IP e estima duração com **mediana ponderada por recência (meia-vida de 14 dias)**, **filtro IQR de outliers**, **faixa P25–P75** (`tempo_real_historico` em `buscarHorarios`), **fallback por velocidade real da linha × faixa horária** e calibração empírica por linha no `statusViagem` (além de `GET /admin/telemetry`).
+- **Reconexão resiliente no WebSocket de áudio (`agent/modules/runner.py`):** persiste o estado da viagem imediatamente no SQLite ao traçar rota/mudar estágio e injeta contexto silencioso ao reconectar no meio do trajeto, sem perder o destino.
+- **Histórico de viagens recentes e `planejarVolta`:** tabela `recent_trips` no SQLite + tools de voz/texto `listarViagensRecentes` e `planejarVolta` para inverter automaticamente a última viagem.
+- **Backup WAL-safe do SQLite e limpeza de cache no Painel Admin:** `GET /admin/backup` (via `sqlite3.Connection.backup()`), `POST /admin/cache/clear` (Urbes + Maps) e limpeza automática de sessões antigas (> 30 dias) na inicialização.
+- **Proteção de conta e toggle `REQUIRE_AUTH`:** novos endpoints `GET /auth/me` e `POST /auth/change-password` protegidos por `Authorization: Bearer <token>`, além do toggle `REQUIRE_AUTH` no Painel Admin para exigir token assinado também em `/chat`, `/favorites`, `/update-position` e `/ws/chat`.
+
 ## [1.5.0] - 2026-12-08
 
 ### Added

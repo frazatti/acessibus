@@ -1,8 +1,11 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, Request, HTTPException
 from fastapi.responses import FileResponse, RedirectResponse
+from starlette.background import BackgroundTask
+import tempfile
 import uvicorn
 import asyncio
+from datetime import datetime
 from modules import process_text_message, process_audio_stream, inject_mock_gps
 from modules.admin import (
     require_admin,
@@ -15,6 +18,10 @@ from modules.admin import (
     save_runtime_env,
     is_maintenance_mode,
     is_registration_enabled,
+    is_auth_required,
+    require_user_token,
+    maybe_require_user_token,
+    change_user_password,
     get_alert_distances,
     list_users,
     add_user,
@@ -22,7 +29,17 @@ from modules.admin import (
     verify_user_credentials,
     delete_user,
 )
-from modules.db import count_persisted_sessions_db, create_auth_token, init_db
+from modules.db import (
+    count_persisted_sessions_db,
+    create_auth_token,
+    create_backup_file,
+    get_telemetry_summary,
+    init_db,
+    prune_old_sessions_db,
+    record_transit_observation,
+    save_session_state_only,
+    verify_auth_token,
+)
 from models import ChatRequest
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
@@ -37,7 +54,8 @@ import time
 START_TIME = time.time()
 install_log_capture()
 init_db()
-record_app_log("INFO", "startup", "Backend AcessiBus iniciado (SQLite WAL ativo).")
+_pruned = prune_old_sessions_db(days=30)
+record_app_log("INFO", "startup", f"Backend AcessiBus iniciado (SQLite WAL ativo; {_pruned} sessões antigas limpas).")
 
 
 @asynccontextmanager
@@ -117,15 +135,19 @@ async def admin_overview(request: Request):
     from modules.runner import active_audio_sessions, active_sessions
     from modules.maps_cache import get_cache_stats
 
+    telemetry = get_telemetry_summary()
     return {
         "ok": True,
         "uptime_sec": int(time.time() - START_TIME),
         "maintenance": is_maintenance_mode(),
         "allow_registration": is_registration_enabled(),
+        "require_auth": is_auth_required(),
         "active_audio_sessions": len(active_audio_sessions),
         "active_sessions": len(active_sessions),
         "persisted_sessions": count_persisted_sessions_db(),
         "users_count": len(list_users()),
+        "telemetry_samples": telemetry["total_samples"],
+        "telemetry_lines": telemetry["distinct_lines"],
         "text_model": os.getenv("TEXT_MODEL", "gemini-2.5-flash"),
         "audio_model": os.getenv("AUDIO_MODEL", "gemini-3.1-flash-live-preview"),
         "maps_cache": get_cache_stats(),
@@ -234,6 +256,47 @@ async def admin_registration(request: Request, payload: MaintenanceRequest):
     return {"ok": True, "allow_registration": is_registration_enabled()}
 
 
+@app.post("/admin/require-auth")
+async def admin_require_auth(request: Request, payload: MaintenanceRequest):
+    ip = require_admin(request)
+    save_runtime_env({"REQUIRE_AUTH": "true" if payload.enabled else "false"})
+    record_audit("require-auth", "on" if payload.enabled else "off", ip)
+    return {"ok": True, "require_auth": is_auth_required()}
+
+
+@app.get("/admin/backup")
+async def admin_backup(request: Request):
+    ip = require_admin(request)
+    fd, tmp_path = tempfile.mkstemp(prefix="acessibus-backup-", suffix=".db")
+    os.close(fd)
+    create_backup_file(tmp_path)
+    filename = f"acessibus-backup-{datetime.now().strftime('%Y%m%d-%H%M')}.db"
+    record_audit("backup-db", filename, ip)
+    return FileResponse(
+        tmp_path,
+        media_type="application/octet-stream",
+        filename=filename,
+        background=BackgroundTask(lambda p=tmp_path: os.path.exists(p) and os.remove(p)),
+    )
+
+
+@app.post("/admin/cache/clear")
+async def admin_clear_cache(request: Request):
+    ip = require_admin(request)
+    from modules.urbes import clear_urbes_cache
+    from modules.maps_cache import clear_maps_cache
+    clear_urbes_cache()
+    clear_maps_cache()
+    record_audit("clear-cache", "Urbes + Maps caches limpos", ip)
+    return {"ok": True}
+
+
+@app.get("/admin/telemetry")
+async def admin_telemetry(request: Request):
+    require_admin(request)
+    return get_telemetry_summary()
+
+
 @app.post("/admin/restart")
 async def admin_restart(request: Request):
     ip = require_admin(request)
@@ -267,13 +330,15 @@ class FavoriteRequest(BaseModel):
 
 
 @app.get("/favorites/{userID}")
-async def get_favorites(userID: str):
+async def get_favorites(request: Request, userID: str):
+    maybe_require_user_token(request, expected_user_id=userID)
     from modules.favorites import list_favorites
     return {"favorites": list_favorites(userID)}
 
 
 @app.post("/favorites/{userID}")
-async def upsert_favorite(userID: str, payload: FavoriteRequest):
+async def upsert_favorite(request: Request, userID: str, payload: FavoriteRequest):
+    maybe_require_user_token(request, expected_user_id=userID)
     from modules.favorites import save_favorite
     try:
         saved = save_favorite(
@@ -290,7 +355,8 @@ async def upsert_favorite(userID: str, payload: FavoriteRequest):
 
 
 @app.delete("/favorites/{userID}/{alias}")
-async def remove_favorite(userID: str, alias: str):
+async def remove_favorite(request: Request, userID: str, alias: str):
+    maybe_require_user_token(request, expected_user_id=userID)
     from modules.favorites import delete_favorite
     removed = delete_favorite(userID, alias)
     if not removed:
@@ -302,6 +368,7 @@ async def remove_favorite(userID: str, alias: str):
 # Aplica limite de requisições por IP (ex: 5 requisições por minuto) para evitar abusos
 @limiter.limit("5/minute") 
 async def chat(request: Request, payload: ChatRequest):
+    maybe_require_user_token(request, expected_user_id=payload.userID)
     if is_maintenance_mode():
         raise HTTPException(status_code=503, detail="AcessiBus em manutenção no momento. Tente novamente em instantes.")
     # Redireciona o payload para o processador responsável apenas pelas respostas textuais
@@ -337,7 +404,39 @@ class RegisterRequest(BaseModel):
 
 @app.get("/auth/config")
 async def auth_config():
-    return {"allow_registration": is_registration_enabled()}
+    return {
+        "allow_registration": is_registration_enabled(),
+        "require_auth": is_auth_required(),
+    }
+
+
+@app.get("/auth/me")
+async def auth_me(request: Request):
+    claims = require_user_token(request)
+    return {
+        "authenticated": True,
+        "user": {
+            "username": claims.get("sub"),
+            "name": claims.get("name"),
+        },
+        "exp": claims.get("exp"),
+    }
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+@app.post("/auth/change-password")
+@limiter.limit("5/minute")
+async def auth_change_password(request: Request, payload: ChangePasswordRequest):
+    claims = require_user_token(request)
+    username = str(claims.get("sub") or "")
+    change_user_password(username, payload.current_password, payload.new_password)
+    ip = request.client.host if request.client else "unknown"
+    record_audit("change-password", username, ip)
+    return {"ok": True, "detail": "Senha alterada com sucesso."}
 
 
 @app.post("/register")
@@ -401,7 +500,8 @@ class PositionRequest(BaseModel):
     targetLng: Optional[float] = None
 
 @app.post("/update-position")
-async def update_position(payload: PositionRequest):
+async def update_position(request: Request, payload: PositionRequest):
+    maybe_require_user_token(request, expected_user_id=payload.userID)
     if payload.lat == 0 and payload.lng == 0:
         return {"status": "ignored", "detail": "Coordenadas GPS ainda não disponíveis."}
 
@@ -465,6 +565,42 @@ async def update_position(payload: PositionRequest):
     effective_proximity = min(900.0, max(proximity_meters, speed_ms * 35.0))
     effective_arrival = min(220.0, max(arrival_meters, speed_ms * 10.0))
     speed_kmh = round(speed_ms * 3.6, 1)
+
+    # Fase 1: Caminhada até o ponto de embarque (alerta de chegada ao ponto + detecção de embarque)
+    if active_state is not None and active_state.get("trip_phase") == "boarding":
+        b_lat = active_state.get("boarding_lat")
+        b_lng = active_state.get("boarding_lng")
+        if b_lat is not None and b_lng is not None:
+            dist_boarding = haversine(payload.lat, payload.lng, float(b_lat), float(b_lng))
+            b_name = active_state.get("boarding_stop_name") or "ponto de embarque"
+            b_line = active_state.get("current_line") or ""
+            b_alerted = bool(active_state.get("boarding_arrived_alerted"))
+
+            if dist_boarding <= 35.0 and not b_alerted:
+                linha_txt = f" da linha {b_line}" if b_line else ""
+                b_msg = (
+                    f"Você chegou no ponto de embarque{linha_txt} ({b_name}), "
+                    f"a cerca de {int(dist_boarding)} metros. Aguarde o ônibus aqui."
+                )
+                from modules import inject_mock_gps
+                enviado = await inject_mock_gps(payload.sessionID, b_msg)
+                if enviado:
+                    active_state["boarding_arrived_alerted"] = True
+                    save_session_state_only(payload.userID, payload.sessionID, active_state)
+                    record_app_log("INFO", "gps-boarding", f"{payload.sessionID}: chegou no embarque ({b_name}, {int(dist_boarding)}m)")
+                    return {
+                        "status": "boarding_arrived",
+                        "phase": "boarding",
+                        "distance_boarding": dist_boarding,
+                        "boarding_stop_name": b_name,
+                    }
+
+            # Detecta embarque no ônibus: já chegou ao ponto e se afastou > 80m, OU está em velocidade de ônibus (>= 16 km/h) afastando-se do embarque
+            if (b_alerted and dist_boarding > 80.0) or (speed_ms >= 4.5 and dist_boarding > 60.0):
+                active_state["trip_phase"] = "in_transit"
+                active_state["boarded_at_ts"] = time.time()
+                save_session_state_only(payload.userID, payload.sessionID, active_state)
+                record_app_log("INFO", "gps-boarding", f"{payload.sessionID}: embarque detectado (vel={speed_kmh} km/h, dist_emb={int(dist_boarding)}m)")
 
     # Atualiza menor distância já observada para detectar "passou do ponto"
     prev_min = active_state.get("min_distance_seen") if active_state is not None else None
@@ -545,6 +681,31 @@ async def update_position(payload: PositionRequest):
                     active_state["overshoot_alerted"] = True
                 else:
                     active_state["alert_stage"] = next_stage
+                    # Ao chegar no ponto de descida (estágio 2), registra telemetria anonimizada do tempo real da viagem
+                    if next_stage == 2 and active_state.get("boarded_at_ts") and not active_state.get("telemetry_recorded"):
+                        try:
+                            from modules.urbes import _get_current_day_key
+                            now_dt = datetime.now()
+                            day_type, _ = _get_current_day_key(now_dt)
+                            actual_sec = int(time.time() - float(active_state["boarded_at_ts"]))
+                            b_lat = active_state.get("boarding_lat")
+                            b_lng = active_state.get("boarding_lng")
+                            seg_dist = int(haversine(float(b_lat), float(b_lng), float(target_lat), float(target_lng))) if b_lat is not None and b_lng is not None else None
+                            recorded = record_transit_observation(
+                                line_code=str(active_state.get("current_line") or ""),
+                                boarding_stop=str(active_state.get("boarding_stop_name") or ""),
+                                arrival_stop=str(target_stop_name or ""),
+                                day_type=day_type,
+                                hour_bucket=now_dt.hour,
+                                actual_sec=actual_sec,
+                                predicted_sec=active_state.get("predicted_leg_sec"),
+                                distance_m=seg_dist,
+                            )
+                            if recorded:
+                                active_state["telemetry_recorded"] = True
+                        except Exception as tel_err:
+                            print(f"[Telemetria] aviso ao registrar observação: {tel_err}", flush=True)
+                save_session_state_only(payload.userID, payload.sessionID, active_state)
             alert_summary = (
                 f"Alerta GPS ({event_kind}, estágio {next_stage}) para {payload.sessionID}: "
                 f"{int(distancia)}m até {target_stop_name} (vel={speed_kmh} km/h, raios={int(effective_proximity)}m/{int(effective_arrival)}m)"
@@ -584,7 +745,13 @@ async def websocket_chat(
     lat: Optional[float] = None,
     lng: Optional[float] = None,
     accuracy: Optional[float] = None,
+    token: Optional[str] = None,
 ):
+    if is_auth_required():
+        claims = verify_auth_token(token or "")
+        if not claims or claims.get("sub") != userID:
+            await websocket.close(code=4401)
+            return
     await process_audio_stream(websocket, userID, sessionID, lat=lat, lng=lng, accuracy=accuracy)
 
 if __name__ == "__main__":

@@ -317,6 +317,22 @@ async def process_audio_stream(
     queue = LiveRequestQueue()
     active_audio_sessions[sessionID] = queue
 
+    # Reconexão resiliente: se houver viagem ativa restaurada do SQLite, injeta contexto silencioso
+    if initial_state.get("target_lat") is not None and int(initial_state.get("alert_stage", 0)) < 2:
+        fase = "caminhando para embarque" if initial_state.get("trip_phase") == "boarding" else "em trânsito no ônibus"
+        linha_atual = initial_state.get("current_line") or "ônibus"
+        ponto_emb = initial_state.get("boarding_stop_name") or ""
+        ponto_desc = initial_state.get("target_stop_name") or "ponto de descida"
+        resumo_rec = (
+            f"[CONTEXTO DE RECONEXÃO] A conexão de áudio foi restabelecida durante uma viagem em andamento. "
+            f"Fase atual: {fase}. Linha: {linha_atual}. "
+            f"{f'Ponto de embarque: {ponto_emb}. ' if ponto_emb else ''}"
+            f"Ponto de descida: {ponto_desc}. "
+            f"Não fale sobre 'reconexão' nem repita a rota inteira sem o usuário pedir; apenas mantenha o acompanhamento ativo."
+        )
+        queue.send_content(types.Content(role="user", parts=[types.Part(text=resumo_rec)]))
+        print(f"[WS Reconexão] Contexto de viagem restaurado para {sessionID}: {ponto_desc} ({fase})", flush=True)
+
     async def receive_from_ws():
         try:
             while True:
@@ -388,14 +404,9 @@ async def process_audio_stream(
     finally:
         active_audio_sessions.pop(sessionID, None)
         active_sessions.pop(sessionID, None)
-        # Salva o estado consolidado ao fechar a conexão de áudio
-        save_interaction(
-            user_id=userID,
-            session_id=sessionID,
-            user_msg="[Fim da sessão de áudio]",
-            agent_msg="[Fim da sessão de áudio]",
-            current_state=session.state
-        )
+        # Persiste o estado consolidado no SQLite sem criar mensagens artificiais no histórico
+        from modules.db import save_session_state_only
+        save_session_state_only(userID, sessionID, session.state)
 
 async def inject_mock_gps(sessionID: str, message: str):
     queue = active_audio_sessions.get(sessionID)

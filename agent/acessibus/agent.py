@@ -424,12 +424,17 @@ async def _compute_route_distance_eta_async(
 def _apply_leg_to_state(state: dict, leg: dict, leg_index: int) -> None:
     """Ativa uma perna de ônibus (baldeação) no state da sessão e zera a máquina de alertas."""
     state["current_leg_index"] = leg_index
+    state["current_line"] = leg.get("linha") or ""
+    state["predicted_leg_sec"] = leg.get("predicted_leg_sec")
     state["target_lat"] = leg["target_lat"]
     state["target_lng"] = leg["target_lng"]
     state["target_stop_name"] = leg["target_stop_name"]
     state["alert_stage"] = 0
     state["min_distance_seen"] = None
     state["overshoot_alerted"] = False
+    state["boarding_arrived_alerted"] = False
+    state["boarded_at_ts"] = None
+    state["telemetry_recorded"] = False
     state.pop("_last_status_route", None)
 
     if leg.get("target_arrival_time"):
@@ -441,6 +446,9 @@ def _apply_leg_to_state(state: dict, leg: dict, leg_index: int) -> None:
         state["boarding_lat"] = leg["boarding_lat"]
         state["boarding_lng"] = leg["boarding_lng"]
         state["boarding_stop_name"] = leg.get("boarding_stop_name") or "ponto de embarque"
+        state["trip_phase"] = "boarding"
+    else:
+        state["trip_phase"] = "in_transit"
 
 
 def _strip_accents(text: str) -> str:
@@ -548,6 +556,47 @@ async def removerLocalFavorito(apelido: str, tool_context=None) -> dict:
     from modules.favorites import delete_favorite
     removed = await asyncio.to_thread(delete_favorite, user_id, apelido)
     return {"ok": removed, "apelido": apelido}
+
+
+async def listarViagensRecentes(limite: int = 5, tool_context=None) -> dict:
+    """Lista os últimos trajetos calculados pelo usuário (útil para repetir ou planejar a volta)."""
+    user_id = str((tool_context.state.get("_user_id") if tool_context and hasattr(tool_context, "state") else None) or "admin")
+    from modules.db import list_recent_trips
+    trips = await asyncio.to_thread(list_recent_trips, user_id, limite)
+    return {"total": len(trips), "viagens": trips}
+
+
+async def planejarVolta(preferencia: str = "LESS_WALKING", tool_context=None) -> dict:
+    """Inverte automaticamente o último trajeto do usuário para voltar ao ponto de origem (ex: 'como eu volto de onde vim?')."""
+    user_id = str((tool_context.state.get("_user_id") if tool_context and hasattr(tool_context, "state") else None) or "admin")
+    from modules.db import get_last_trip
+    last = await asyncio.to_thread(get_last_trip, user_id)
+    if not last or last.get("origin_lat") is None or last.get("origin_lng") is None:
+        return {
+            "disponivel": False,
+            "erro": "Ainda não há uma viagem recente salva para inverter. Pergunte ao usuário para onde ele deseja voltar.",
+        }
+
+    # Origem da volta: GPS atual (se disponível), senão destino da última viagem
+    origem = None
+    if tool_context and hasattr(tool_context, "state"):
+        u_lat = tool_context.state.get("user_lat")
+        u_lng = tool_context.state.get("user_lng")
+        if u_lat is not None and u_lng is not None and not (u_lat == 0 and u_lng == 0):
+            origem = f"{u_lat},{u_lng}"
+    if not origem:
+        if last.get("dest_lat") is not None and last.get("dest_lng") is not None:
+            origem = f"{last['dest_lat']},{last['dest_lng']}"
+        else:
+            return {"disponivel": False, "erro": "GPS atual indisponível para calcular a rota de volta."}
+
+    destino = f"{last['origin_lat']},{last['origin_lng']}"
+    rota = await buscarHorarios(origem, destino, preferencia=preferencia, tool_context=tool_context)
+    if not rota:
+        return {"disponivel": False, "erro": "Não foi possível calcular uma rota de volta no momento."}
+    if isinstance(rota, dict):
+        rota["volta_para"] = last.get("origin_label", "origem anterior")
+    return rota
 
 
 async def avancarProximaEtapa(tool_context=None) -> dict:
@@ -734,7 +783,11 @@ async def statusViagem(tool_context=None) -> dict:
 
     tempo_onibus = None
     if route_info and route_info.get("duracao_segundos") is not None:
-        fator = 1.3 if dist_m > 500 else 1.0
+        if dist_m > 500:
+            from modules.db import get_empirical_line_factor
+            fator = await asyncio.to_thread(get_empirical_line_factor, str(st.get("current_line") or ""), 1.3)
+        else:
+            fator = 1.0
         mins = max(1, int(round((route_info["duracao_segundos"] * fator) / 60.0)))
         tempo_onibus = f"cerca de {mins} minuto" if mins == 1 else f"cerca de {mins} minutos"
 
@@ -743,6 +796,7 @@ async def statusViagem(tool_context=None) -> dict:
     resp_status = {
         "disponivel": True,
         "viagem_ativa": True,
+        "fase_viagem": "caminhando_para_embarque" if st.get("trip_phase") == "boarding" else "no_onibus",
         "local_atual": endereco_atual or f"{u_lat},{u_lng}",
         "ponto_descida": t_nome,
         "distancia_trajeto": route_info["distancia_texto"] if route_info and route_info.get("distancia_texto") else f"{dist_reta} metros",
@@ -858,11 +912,48 @@ async def _enrich_transit_step_async(step: dict, client: httpx.AsyncClient) -> t
         if ponto and ponto != "-":
             passo_onibus["ponto_urbes"] = ponto
 
+    # Consulta telemetria histórica anonimizada (mediana ponderada com decaimento 14d, P25–P75 e fallback por velocidade da linha)
+    try:
+        from modules.db import get_empirical_segment_eta
+        from modules.urbes import _get_current_day_key
+        now_local = datetime.now()
+        day_type, _ = _get_current_day_key(now_local)
+        emp = await asyncio.to_thread(
+            get_empirical_segment_eta,
+            line_name,
+            dep_stop,
+            arr_stop,
+            day_type,
+            now_local.hour,
+            step.get("distanceMeters"),
+        )
+        if emp:
+            if emp["p25_min"] != emp["p75_min"]:
+                passo_onibus["tempo_real_historico"] = (
+                    f"normalmente entre {emp['p25_min']} e {emp['p75_min']} minutos "
+                    f"(mediana {emp['median_min']} min, baseado em {emp['samples']} viagens reais)"
+                )
+            else:
+                passo_onibus["tempo_real_historico"] = (
+                    f"cerca de {emp['median_min']} minutos (baseado em {emp['samples']} viagens reais)"
+                )
+    except Exception:
+        pass
+
+    raw_step_dur = step.get("staticDuration", "")
+    predicted_sec = None
+    if isinstance(raw_step_dur, str) and raw_step_dur.endswith("s"):
+        try:
+            predicted_sec = int(float(raw_step_dur[:-1]))
+        except ValueError:
+            predicted_sec = None
+
     leg_meta = None
     if arr_latlng.get("latitude") is not None:
         stop_label = arr_ref if (arr_ref and is_raw_street_address(arr_stop)) else (arr_stop or "ponto de descida")
         leg_meta = {
             "linha": line_name,
+            "predicted_leg_sec": predicted_sec,
             "boarding_stop_name": dep_ref or dep_stop,
             "boarding_lat": dep_latlng.get("latitude"),
             "boarding_lng": dep_latlng.get("longitude"),
@@ -948,6 +1039,7 @@ async def buscarHorarios(
             "routes.legs.endLocation",
             "routes.legs.steps.travelMode",
             "routes.legs.steps.distanceMeters",
+            "routes.legs.steps.staticDuration",
             "routes.legs.steps.localizedValues",
             "routes.legs.steps.navigationInstruction",
             "routes.legs.steps.transitDetails",
@@ -1022,6 +1114,28 @@ async def buscarHorarios(
                         f"'{stop_name}' ({transit_legs[0]['target_lat']}, {transit_legs[0]['target_lng']})",
                         flush=True,
                     )
+                    # Persiste estado imediatamente no SQLite (resiliência em reconexões de voz) + registra viagem recente
+                    uid = tool_context.state.get("_user_id")
+                    sid = tool_context.state.get("_session_id")
+                    if uid and sid:
+                        from modules.db import save_session_state_only, record_recent_trip
+                        await asyncio.to_thread(save_session_state_only, str(uid), str(sid), dict(tool_context.state))
+                        start_ll = (leg.get("startLocation") or {}).get("latLng") or {}
+                        end_ll = (leg.get("endLocation") or {}).get("latLng") or {}
+                        origin_lbl = transit_legs[0].get("boarding_stop_name") or "Origem"
+                        lines_str = " → ".join(l.get("linha", "") for l in transit_legs if l.get("linha"))
+                        await asyncio.to_thread(
+                            record_recent_trip,
+                            str(uid),
+                            origin_lbl,
+                            start_ll.get("latitude"),
+                            start_ll.get("longitude"),
+                            stop_name,
+                            end_ll.get("latitude"),
+                            end_ll.get("longitude"),
+                            id_destino if "," not in id_destino else None,
+                            lines_str,
+                        )
 
                 resultado_rota: dict = {
                     "api": "routes_v2",
@@ -1115,6 +1229,8 @@ COMMON_TOOLS = [
     salvarLocalFavorito,
     listarLocaisFavoritos,
     removerLocalFavorito,
+    listarViagensRecentes,
+    planejarVolta,
 ]
 
 acessiBusTextAgent = Agent(
@@ -1135,6 +1251,7 @@ acessiBusTextAgent = Agent(
     - Se o usuário disser que já desceu/pegou o próximo ônibus numa baldeação, use `avancarProximaEtapa`.
     - Se o usuário perguntar sobre algo mencionado mais cedo na conversa que não esteja visível na janela recente, use `buscarHistoricoConversa`.
     - Se o usuário pedir para salvar, listar ou remover um local favorito (ex: "salva onde estou como Casa", "quais meus favoritos?"), use `salvarLocalFavorito`, `listarLocaisFavoritos` ou `removerLocalFavorito`.
+    - Se o usuário pedir para voltar de onde veio (ex: "como eu volto?", "me leva de volta"), use `planejarVolta`; se quiser ver viagens anteriores, use `listarViagensRecentes`.
     - Dê as instruções em formato de Markdown usando **negrito** para destacar os nomes dos locais e ônibus.
     - Formate em bullet points curtos para facilitar a leitura.
 
@@ -1182,7 +1299,7 @@ acessiBusAudioAgent = Agent(
     - Sempre que a rota informar `referencia_embarque` ou `referencia_desembarque` (como um terminal ou local conhecido), fale esse ponto de referência junto com a rua, pois facilita muito para o passageiro se localizar.
     - Sempre que a rota trouxer `horarios_oficiais_urbes`, verifique se bate com o horário do Maps; se divergir, avise o passageiro com o horário oficial de saída da Urbes. Se houver `feriado`, avise que hoje é feriado e os ônibus seguem horário de domingo. Se houver `plataforma_urbes` ou `ponto_urbes`, diga a plataforma e o ponto no terminal.
     - Se a rota trouxer `alternativa`, cite rapidamente que há uma segunda opção (plano B) caso ele perca ou prefira outro ônibus.
-    - Use `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto, `avancarProximaEtapa` se o passageiro avisar que já pegou o próximo ônibus numa baldeação, `buscarHistoricoConversa` se precisarem relembrar algo falado antes na conversa, e `salvarLocalFavorito` / `listarLocaisFavoritos` / `removerLocalFavorito` para gerenciar favoritos por voz.
+    - Use `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto, `avancarProximaEtapa` se o passageiro avisar que já pegou o próximo ônibus numa baldeação, `buscarHistoricoConversa` se precisarem relembrar algo falado antes na conversa, `salvarLocalFavorito` / `listarLocaisFavoritos` / `removerLocalFavorito` para favoritos por voz, e `planejarVolta` / `listarViagensRecentes` quando quiser voltar de onde veio.
     """,
     tools=COMMON_TOOLS,
 )

@@ -381,3 +381,11 @@ def get_urbes_itinerary(linha: str) -> Optional[Dict[str, Any]]:
         "nome_linha": line_meta["nome"],
         **data,
     }
+
+
+def clear_urbes_cache() -> None:
+    try:
+        if os.path.exists(CACHE_PATH):
+            os.remove(CACHE_PATH)
+    except Exception:
+        pass

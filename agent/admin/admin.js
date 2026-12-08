@@ -104,15 +104,25 @@ async function renderOverview() {
         <div class="kpi-value">${data.maps_cache ? `${data.maps_cache.hit_rate_pct}%` : '0%'}</div>
         <div class="kpi-sub">${data.maps_cache ? `${data.maps_cache.hits} hits · ${data.maps_cache.misses} misses · ${data.maps_cache.place_ids_cached} Place IDs` : 'Sem dados'}</div>
       </div>
+      <div class="card">
+        <div class="kpi-label">Telemetria Anonimizada</div>
+        <div class="kpi-value">${data.telemetry_samples ?? 0}</div>
+        <div class="kpi-sub">${data.telemetry_lines ?? 0} linha(s) com tempos reais · Auth rotas: ${data.require_auth ? 'Obrigatório' : 'Opcional'}</div>
+      </div>
     </div>
 
     <div class="card">
       <h3>Ações Rápidas do Servidor</h3>
-      <p class="hint">O modo manutenção bloqueia novas mensagens de chat temporariamente. O reinício encerra o processo e o Docker Compose sobe novamente em ~2 segundos.</p>
+      <p class="hint">O modo manutenção bloqueia novas mensagens de chat temporariamente. O backup baixa uma cópia consistente (WAL-safe) do banco SQLite.</p>
       <div class="actions-row">
         <button id="btn-toggle-reg" class="btn ${data.allow_registration ? 'btn-warning' : 'btn-primary'}" type="button">
           ${data.allow_registration ? 'Desabilitar Cadastro de Contas' : 'Habilitar Cadastro de Contas'}
         </button>
+        <button id="btn-toggle-auth" class="btn ${data.require_auth ? 'btn-warning' : ''}" type="button">
+          ${data.require_auth ? 'Auth nas Rotas: Obrigatório' : 'Auth nas Rotas: Opcional'}
+        </button>
+        <button id="btn-backup-db" class="btn btn-primary" type="button">Baixar Backup (.db)</button>
+        <button id="btn-clear-cache" class="btn" type="button">Limpar Cache (Urbes + Maps)</button>
         <button id="btn-toggle-maint" class="btn btn-warning" type="button">
           ${data.maintenance ? 'Desativar Modo Manutenção' : 'Ativar Modo Manutenção'}
         </button>
@@ -128,6 +138,55 @@ async function renderOverview() {
         body: JSON.stringify({ enabled: !data.allow_registration }),
       });
       showToast(`Cadastro público de contas ${!data.allow_registration ? 'habilitado' : 'desabilitado'}.`);
+      await renderOverview();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  };
+
+  $('#btn-toggle-auth').onclick = async () => {
+    const next = !data.require_auth;
+    if (next && !confirm('Exigir token Bearer em todas as rotas de usuário (/chat, /favorites, /update-position, /ws)? Certifique-se de que o frontend já envia o token.')) return;
+    try {
+      await api('require-auth', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: next }),
+      });
+      showToast(`Proteção obrigatória por token ${next ? 'ativada' : 'desativada'}.`);
+      await renderOverview();
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  };
+
+  $('#btn-backup-db').onclick = async () => {
+    try {
+      const res = await fetch('./backup', {
+        headers: { Authorization: `Bearer ${getToken()}` },
+      });
+      if (!res.ok) throw new Error(`Erro HTTP ${res.status} ao gerar backup`);
+      const blob = await res.blob();
+      const cd = res.headers.get('content-disposition') || '';
+      const m = cd.match(/filename="?([^"]+)"?/i);
+      const fname = m ? m[1] : 'acessibus-backup.db';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fname;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast(`Backup ${fname} baixado com sucesso.`);
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  };
+
+  $('#btn-clear-cache').onclick = async () => {
+    try {
+      await api('cache/clear', { method: 'POST' });
+      showToast('Caches da Urbes e Google Maps limpos.');
       await renderOverview();
     } catch (e) {
       showToast(e.message, true);

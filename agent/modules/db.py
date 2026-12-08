@@ -2,11 +2,13 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import sqlite3
 import threading
 import time
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -125,6 +127,51 @@ def init_db() -> None:
                 """
                 CREATE INDEX IF NOT EXISTS idx_messages_user_session
                 ON messages(user_id, session_id, id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS transit_telemetry (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    line_code TEXT NOT NULL,
+                    boarding_stop TEXT NOT NULL,
+                    arrival_stop TEXT NOT NULL,
+                    day_type TEXT NOT NULL,
+                    hour_bucket INTEGER NOT NULL,
+                    predicted_sec INTEGER,
+                    actual_sec INTEGER NOT NULL,
+                    distance_m INTEGER,
+                    day_date TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_telemetry_segment
+                ON transit_telemetry(line_code, day_type, hour_bucket)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS recent_trips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    origin_label TEXT NOT NULL,
+                    origin_lat REAL,
+                    origin_lng REAL,
+                    dest_label TEXT NOT NULL,
+                    dest_lat REAL,
+                    dest_lng REAL,
+                    dest_place_id TEXT,
+                    lines_summary TEXT,
+                    created_at INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_recent_trips_user
+                ON recent_trips(user_id, id DESC)
                 """
             )
             _migrate_legacy_users(conn)
@@ -251,6 +298,17 @@ def delete_user_db(username: str) -> bool:
         return cur.rowcount > 0
 
 
+def update_user_password_db(username: str, new_password: str) -> bool:
+    phash = hash_password(new_password)
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE users SET password_hash = ? WHERE username = ?",
+            (phash, username),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
 def verify_user_credentials_db(username: str, password: str) -> Optional[Dict[str, str]]:
     uname = (username or "").strip()
     if not uname or not password:
@@ -309,3 +367,371 @@ def count_persisted_sessions_db() -> int:
     with connect() as conn:
         row = conn.execute("SELECT COUNT(*) AS cnt FROM sessions").fetchone()
     return int(row["cnt"]) if row else 0
+
+
+def save_session_state_only(user_id: str, session_id: str, state: Dict[str, Any]) -> None:
+    """Persiste apenas o estado da sessão no SQLite (usado em voz/GPS sem criar mensagens artificiais)."""
+    now_ts = int(time.time())
+    state_json = json.dumps(state or {}, ensure_ascii=False, default=str)
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO sessions (user_id, session_id, state_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id, session_id) DO UPDATE SET
+                state_json = excluded.state_json,
+                updated_at = excluded.updated_at
+            """,
+            (str(user_id), str(session_id), state_json, now_ts),
+        )
+        conn.commit()
+
+
+def prune_old_sessions_db(days: int = 30) -> int:
+    """Remove sessões e mensagens inativas há mais de N dias."""
+    cutoff = int(time.time()) - max(1, int(days)) * 86400
+    with connect() as conn:
+        old_rows = conn.execute(
+            "SELECT user_id, session_id FROM sessions WHERE updated_at < ?",
+            (cutoff,),
+        ).fetchall()
+        for r in old_rows:
+            conn.execute(
+                "DELETE FROM messages WHERE user_id = ? AND session_id = ?",
+                (r["user_id"], r["session_id"]),
+            )
+        cur = conn.execute("DELETE FROM sessions WHERE updated_at < ?", (cutoff,))
+        conn.commit()
+        return cur.rowcount
+
+
+def create_backup_file(dest_path: str) -> str:
+    """Cria cópia consistente do banco SQLite usando a API nativa backup() (seguro com WAL ativo)."""
+    init_db()
+    src = _raw_connect()
+    try:
+        dst = sqlite3.connect(dest_path)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    return dest_path
+
+
+# ============================================================================
+# Telemetria Anonimizada de Tempo de Viagem (LGPD-safe: sem user_id / session_id)
+# ============================================================================
+def _norm_stop(text: str) -> str:
+    return " ".join((text or "").strip().lower().split())[:120]
+
+
+def record_transit_observation(
+    line_code: str,
+    boarding_stop: str,
+    arrival_stop: str,
+    day_type: str,
+    hour_bucket: int,
+    actual_sec: int,
+    predicted_sec: Optional[int] = None,
+    distance_m: Optional[int] = None,
+) -> bool:
+    """Registra tempo real anonimizado de um trecho de ônibus (filtra outliers < 60s ou > 3h)."""
+    if actual_sec < 60 or actual_sec > 10800:
+        return False
+    line = (line_code or "").strip().upper()[:24]
+    b_stop = _norm_stop(boarding_stop)
+    a_stop = _norm_stop(arrival_stop)
+    if not line or not b_stop or not a_stop:
+        return False
+
+    day_date = datetime.now().strftime("%Y-%m-%d")
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO transit_telemetry
+                (line_code, boarding_stop, arrival_stop, day_type, hour_bucket, predicted_sec, actual_sec, distance_m, day_date)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                line,
+                b_stop,
+                a_stop,
+                day_type,
+                max(0, min(23, int(hour_bucket))),
+                int(predicted_sec) if predicted_sec and predicted_sec > 0 else None,
+                int(actual_sec),
+                int(distance_m) if distance_m and distance_m > 0 else None,
+                day_date,
+            ),
+        )
+        conn.commit()
+    return True
+
+
+def _recency_weight(day_date_str: str, half_life_days: float = 14.0) -> float:
+    """Peso exponencial por recência (meia-vida padrão de 14 dias)."""
+    try:
+        d = date.fromisoformat((day_date_str or "")[:10])
+        age_days = max(0, (date.today() - d).days)
+        return math.exp(-math.log(2.0) * age_days / half_life_days)
+    except Exception:
+        return 0.5
+
+
+def _simple_quantile(sorted_vals: List[float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = q * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def _filter_iqr_outliers(pairs: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    """Remove outliers anormais pelo método IQR (1.5 × intervalo interquartil)."""
+    if len(pairs) < 4:
+        return pairs
+    vals = sorted(v for v, _ in pairs)
+    q1 = _simple_quantile(vals, 0.25)
+    q3 = _simple_quantile(vals, 0.75)
+    iqr = q3 - q1
+    if iqr <= 0:
+        return pairs
+    lo = q1 - 1.5 * iqr
+    hi = q3 + 1.5 * iqr
+    filtered = [(v, w) for v, w in pairs if lo <= v <= hi]
+    return filtered if len(filtered) >= 2 else pairs
+
+
+def _weighted_quantile(pairs: List[Tuple[float, float]], q: float) -> float:
+    """Calcula quantil ponderado (0.25 = P25, 0.50 = mediana ponderada, 0.75 = P75)."""
+    ordered = sorted(pairs, key=lambda x: x[0])
+    total_w = sum(w for _, w in ordered)
+    if total_w <= 0:
+        return ordered[len(ordered) // 2][0]
+    target = q * total_w
+    acc = 0.0
+    for val, w in ordered:
+        acc += w
+        if acc >= target:
+            return val
+    return ordered[-1][0]
+
+
+def get_empirical_segment_eta(
+    line_code: str,
+    boarding_stop: str,
+    arrival_stop: str,
+    day_type: str,
+    hour_bucket: int,
+    distance_m: Optional[int] = None,
+    min_samples: int = 3,
+) -> Optional[Dict[str, Any]]:
+    """Estima tempo real (mediana ponderada + P25–P75) com decaimento por recência (14d), filtro IQR e fallback por velocidade da linha."""
+    line = (line_code or "").strip().upper()[:24]
+    b_stop = _norm_stop(boarding_stop)
+    a_stop = _norm_stop(arrival_stop)
+    if not line:
+        return None
+
+    pairs: List[Tuple[float, float]] = []
+    scope = ""
+
+    with connect() as conn:
+        if b_stop and a_stop:
+            # 1. Mesmo trecho + mesmo tipo de dia + faixa horária (±1h)
+            rows = conn.execute(
+                """
+                SELECT actual_sec, day_date FROM transit_telemetry
+                WHERE line_code = ? AND boarding_stop = ? AND arrival_stop = ?
+                  AND day_type = ? AND ABS(hour_bucket - ?) <= 1
+                ORDER BY id DESC LIMIT 60
+                """,
+                (line, b_stop, a_stop, day_type, int(hour_bucket)),
+            ).fetchall()
+            if len(rows) >= min_samples:
+                pairs = [(float(r["actual_sec"]), _recency_weight(r["day_date"])) for r in rows]
+                scope = "trecho_horario"
+            else:
+                # 2. Mesmo trecho + mesmo tipo de dia (qualquer hora)
+                rows = conn.execute(
+                    """
+                    SELECT actual_sec, day_date FROM transit_telemetry
+                    WHERE line_code = ? AND boarding_stop = ? AND arrival_stop = ?
+                      AND day_type = ?
+                    ORDER BY id DESC LIMIT 60
+                    """,
+                    (line, b_stop, a_stop, day_type),
+                ).fetchall()
+                if len(rows) >= min_samples:
+                    pairs = [(float(r["actual_sec"]), _recency_weight(r["day_date"])) for r in rows]
+                    scope = "trecho_dia"
+
+        # 3. Fallback por velocidade real (m/s) da mesma linha naquela faixa horária/dia
+        if not pairs and distance_m and int(distance_m) >= 200:
+            dist_val = float(distance_m)
+            speed_rows = conn.execute(
+                """
+                SELECT distance_m, actual_sec, day_date FROM transit_telemetry
+                WHERE line_code = ? AND day_type = ? AND ABS(hour_bucket - ?) <= 1
+                  AND distance_m IS NOT NULL AND distance_m >= 200 AND actual_sec >= 60
+                ORDER BY id DESC LIMIT 60
+                """,
+                (line, day_type, int(hour_bucket)),
+            ).fetchall()
+            scope = "velocidade_linha_horario"
+            if len(speed_rows) < min_samples:
+                speed_rows = conn.execute(
+                    """
+                    SELECT distance_m, actual_sec, day_date FROM transit_telemetry
+                    WHERE line_code = ? AND day_type = ?
+                      AND distance_m IS NOT NULL AND distance_m >= 200 AND actual_sec >= 60
+                    ORDER BY id DESC LIMIT 60
+                    """,
+                    (line, day_type),
+                ).fetchall()
+                scope = "velocidade_linha_dia"
+
+            if len(speed_rows) >= min_samples:
+                for r in speed_rows:
+                    spd = float(r["distance_m"]) / float(r["actual_sec"])
+                    # Velocidade plausível de ônibus urbano: 1.0 m/s (~3.6 km/h) a 22 m/s (~79 km/h)
+                    if 1.0 <= spd <= 22.0:
+                        est_sec = dist_val / spd
+                        pairs.append((est_sec, _recency_weight(r["day_date"])))
+
+    if len(pairs) < min_samples:
+        return None
+
+    cleaned = _filter_iqr_outliers(pairs)
+    med = int(round(_weighted_quantile(cleaned, 0.50)))
+    p25 = int(round(_weighted_quantile(cleaned, 0.25)))
+    p75 = int(round(_weighted_quantile(cleaned, 0.75)))
+    return {
+        "median_sec": med,
+        "median_min": max(1, int(round(med / 60.0))),
+        "p25_min": max(1, int(round(p25 / 60.0))),
+        "p75_min": max(1, int(round(p75 / 60.0))),
+        "samples": len(cleaned),
+        "scope": scope,
+    }
+
+
+def get_empirical_line_factor(line_code: str, default_factor: float = 1.3, min_samples: int = 3) -> float:
+    """Calcula fator real (tempo_real / tempo_previsto) da linha com decaimento exponencial (14d) e filtro IQR."""
+    line = (line_code or "").strip().upper()[:24]
+    if not line:
+        return default_factor
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT actual_sec, predicted_sec, day_date FROM transit_telemetry
+            WHERE line_code = ? AND predicted_sec IS NOT NULL AND predicted_sec >= 60
+            ORDER BY id DESC LIMIT 60
+            """,
+            (line,),
+        ).fetchall()
+    if len(rows) < min_samples:
+        return default_factor
+    pairs = [
+        (float(r["actual_sec"]) / float(r["predicted_sec"]), _recency_weight(r["day_date"]))
+        for r in rows
+    ]
+    cleaned = _filter_iqr_outliers(pairs)
+    med = _weighted_quantile(cleaned, 0.50)
+    return round(max(0.85, min(2.2, med)), 2)
+
+
+def get_telemetry_summary() -> Dict[str, Any]:
+    with connect() as conn:
+        total_row = conn.execute("SELECT COUNT(*) AS cnt, COUNT(DISTINCT line_code) AS lines FROM transit_telemetry").fetchone()
+        recent_rows = conn.execute(
+            """
+            SELECT line_code, boarding_stop, arrival_stop, day_type, hour_bucket,
+                   predicted_sec, actual_sec, distance_m, day_date
+            FROM transit_telemetry
+            ORDER BY id DESC LIMIT 100
+            """
+        ).fetchall()
+    return {
+        "total_samples": int(total_row["cnt"]) if total_row else 0,
+        "distinct_lines": int(total_row["lines"]) if total_row else 0,
+        "recent": [dict(r) for r in recent_rows],
+    }
+
+
+# ============================================================================
+# Histórico de Viagens Recentes (por usuário, para "planejarVolta")
+# ============================================================================
+def record_recent_trip(
+    user_id: str,
+    origin_label: str,
+    origin_lat: Optional[float],
+    origin_lng: Optional[float],
+    dest_label: str,
+    dest_lat: Optional[float],
+    dest_lng: Optional[float],
+    dest_place_id: Optional[str] = None,
+    lines_summary: str = "",
+) -> None:
+    uid = str(user_id or "").strip()
+    if not uid:
+        return
+    now = int(time.time())
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO recent_trips
+                (user_id, origin_label, origin_lat, origin_lng, dest_label, dest_lat, dest_lng, dest_place_id, lines_summary, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                uid,
+                (origin_label or "Origem")[:160],
+                origin_lat,
+                origin_lng,
+                (dest_label or "Destino")[:160],
+                dest_lat,
+                dest_lng,
+                dest_place_id,
+                (lines_summary or "")[:120],
+                now,
+            ),
+        )
+        # Mantém até 20 viagens recentes por usuário
+        conn.execute(
+            """
+            DELETE FROM recent_trips
+            WHERE user_id = ? AND id NOT IN (
+                SELECT id FROM recent_trips WHERE user_id = ? ORDER BY id DESC LIMIT 20
+            )
+            """,
+            (uid, uid),
+        )
+        conn.commit()
+
+
+def list_recent_trips(user_id: str, limit: int = 5) -> List[Dict[str, Any]]:
+    max_items = max(1, min(20, int(limit or 5)))
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT origin_label, origin_lat, origin_lng, dest_label, dest_lat, dest_lng,
+                   dest_place_id, lines_summary, created_at
+            FROM recent_trips
+            WHERE user_id = ?
+            ORDER BY id DESC LIMIT ?
+            """,
+            (str(user_id), max_items),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_last_trip(user_id: str) -> Optional[Dict[str, Any]]:
+    trips = list_recent_trips(user_id, limit=1)
+    return trips[0] if trips else None

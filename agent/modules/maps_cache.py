@@ -171,3 +171,17 @@ def get_cache_stats() -> Dict[str, Any]:
         "place_ids_cached": place_count,
         "detail": dict(_stats),
     }
+
+
+def clear_maps_cache() -> None:
+    global _place_cache
+    _place_cache = {}
+    _nearby_cache.clear()
+    _revgeo_cache.clear()
+    for k in _stats:
+        _stats[k] = 0
+    try:
+        if os.path.exists(PLACE_CACHE_PATH):
+            os.remove(PLACE_CACHE_PATH)
+    except Exception:
+        pass

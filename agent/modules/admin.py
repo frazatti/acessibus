@@ -14,6 +14,8 @@ from modules.db import (
     list_audit_db,
     list_users_db,
     record_audit_db,
+    update_user_password_db,
+    verify_auth_token,
     verify_user_credentials_db,
 )
 
@@ -36,6 +38,7 @@ MANAGED_ENV_KEYS = {
     "ARRIVAL_ALERT_METERS": {"secret": False, "default": "50", "label": "Distância Alerta Chegada (m)"},
     "ROUTES_TRAFFIC_AWARE": {"secret": False, "default": "false", "label": "Trânsito ao vivo no statusViagem (true=Pro / false=Essentials)"},
     "ALLOW_REGISTRATION": {"secret": False, "default": "false", "label": "Permitir Cadastro de Contas (true/false)"},
+    "REQUIRE_AUTH": {"secret": False, "default": "false", "label": "Exigir Token nas Rotas de Usuário (true/false)"},
     "MAINTENANCE_MODE": {"secret": False, "default": "false", "label": "Modo Manutenção (true/false)"},
 }
 
@@ -185,7 +188,7 @@ def save_runtime_env(updates: Dict[str, str]) -> Dict[str, str]:
                 val = str(num)
             except ValueError:
                 raise HTTPException(status_code=400, detail=f"{key} deve ser um número entre 10 e 5000.")
-        if key in ("MAINTENANCE_MODE", "ROUTES_TRAFFIC_AWARE", "ALLOW_REGISTRATION"):
+        if key in ("MAINTENANCE_MODE", "ROUTES_TRAFFIC_AWARE", "ALLOW_REGISTRATION", "REQUIRE_AUTH"):
             val = "true" if val.lower() in ("true", "1", "yes", "on") else "false"
 
         os.environ[key] = val
@@ -218,6 +221,39 @@ def is_maintenance_mode() -> bool:
 
 def is_registration_enabled() -> bool:
     return (os.getenv("ALLOW_REGISTRATION", "false") or "false").lower() == "true"
+
+
+def is_auth_required() -> bool:
+    return (os.getenv("REQUIRE_AUTH", "false") or "false").lower() == "true"
+
+
+def require_user_token(request: Request, expected_user_id: Optional[str] = None) -> Dict[str, Any]:
+    """Valida Authorization: Bearer <user_token> (HMAC-SHA256)."""
+    auth = request.headers.get("authorization", "")
+    parts = auth.split(" ", 1)
+    token = parts[1].strip() if len(parts) == 2 and parts[0].lower() == "bearer" else ""
+    claims = verify_auth_token(token)
+    if not claims:
+        raise HTTPException(status_code=401, detail="Token de usuário inválido ou expirado. Faça login novamente.")
+    if expected_user_id and claims.get("sub") != expected_user_id:
+        raise HTTPException(status_code=403, detail="Acesso negado para outro usuário.")
+    return claims
+
+
+def maybe_require_user_token(request: Request, expected_user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Exige token de usuário apenas quando REQUIRE_AUTH=true (compatível com front legado quando false)."""
+    if not is_auth_required():
+        return None
+    return require_user_token(request, expected_user_id=expected_user_id)
+
+
+def change_user_password(username: str, current_password: str, new_password: str) -> None:
+    if len(new_password or "") < 6:
+        raise HTTPException(status_code=400, detail="A nova senha deve ter pelo menos 6 caracteres.")
+    user = verify_user_credentials_db(username, current_password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Senha atual incorreta.")
+    update_user_password_db(username, new_password)
 
 
 def get_alert_distances() -> tuple[float, float]:
