@@ -15,14 +15,17 @@ Regras para **qualquer pessoa ou agente de IA** (Google Antigravity, Claude Code
 ## 2. Estrutura do repositório
 
 ```text
-agent/                  Backend FastAPI + Google ADK (Python 3.12) — ATIVO
+backend/                Backend FastAPI + Google ADK (Python 3.12) — ATIVO
   acessibus/agent.py    Definição dos agentes (voz/texto) e tools (Maps Routes v2, Places New, Urbes, GPS/bússola)
-  modules/runner.py     Execução ADK, WebSocket de áudio Live e telemetria GPS/trajetória
-  modules/urbes.py      Consulta com cache em disco (24h horários / 7d itinerários e plataformas) da Urbes (Sorocaba)
+  modules/db.py         Banco SQLite unificado (WAL em sessions/acessibus.db: users, favorites, sessions, audit, telemetria)
+  modules/runner.py     Execução ADK, WebSocket de áudio Live (VAD manual) e telemetria GPS/trajetória
+  modules/urbes.py      Consulta com cache em disco (24h horários / 7d itinerários e plataformas) + feriados da Urbes
   modules/admin.py      Autenticação Bearer ADMIN_TOKEN, persistência de env em tempo real, usuários e auditoria
   admin/                Interface web estática do Painel Admin (/admin/)
-  main.py               Rotas HTTP/WS, /health, /update-position (máquina de alertas sem spam) e /admin/
-prototipo-front/        Frontend React 19 + TypeScript + Vite — ATIVO (dist/ servido pelo Nginx em produção)
+  main.py               Rotas HTTP/WS, /health, /update-position (embarque + descida sem spam) e /admin/
+prototipo-front/        Frontend web provisório React 19 + TypeScript + Vite — ATIVO (dist/ servido pelo Nginx em produção)
+frontend/               Scaffold do futuro app unificado Expo (React Native + Web: Android APK, iOS e Web)
+landing-page/           Landing page institucional
 deploy/                 Scripts de auto-update GitOps na VM (auto-update.sh e install-auto-update.sh)
 tools/version.mjs       Sincroniza e valida a versão + abre seção no CHANGELOG.md
 .githooks/pre-commit    Bloqueia commit sem bump de versão ou sem entrada preenchida no CHANGELOG.md
@@ -59,9 +62,9 @@ O público-alvo são pessoas **cegas e com baixa visão** usando **TalkBack (And
 ## 5. Backend, Segurança e Deploy
 
 - **Sem monkey patch no ADK:** mantenha `google-adk >= 2.16.0` e `google-genai >= 3.7.0`, que suportam `send_realtime_input` nativamente para `gemini-3.1-flash-live-preview`.
-- **Segredos:** nunca versione `.env`, chaves de API ou `users.json`. Variáveis alteradas no painel `/admin/` ficam em `agent/sessions/runtime_env.json` (gitignored e persistido no volume Docker).
-- **CORS:** configurável via `ALLOWED_ORIGINS` em `agent/main.py`.
-- **Auto-update na VM:** `deploy/auto-update.sh` (rodando a cada 1 min via `acessibus-update.timer`) só faz `--build` quando `agent/Dockerfile` ou `agent/requirements.txt` mudam, e aguarda chamadas de voz ativas (`/health`) encerrarem antes de reiniciar o backend.
+- **Segredos:** nunca versione `.env`, chaves de API ou `users.json`. Variáveis alteradas no painel `/admin/` ficam em `backend/sessions/runtime_env.json` (gitignored e persistido no volume Docker).
+- **CORS:** configurável via `ALLOWED_ORIGINS` em `backend/main.py`.
+- **Auto-update na VM:** `deploy/auto-update.sh` (rodando a cada 1 min via `acessibus-update.timer`) só faz `--build` quando `backend/Dockerfile` ou `backend/requirements.txt` mudam, e aguarda chamadas de voz ativas (`/health`) encerrarem antes de reiniciar o backend.
 - **Sem arquivos de teste exploratórios soltos** ou logs (`.log`) versionados no repositório.
 
 ---

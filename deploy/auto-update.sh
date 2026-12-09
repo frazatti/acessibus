@@ -7,8 +7,9 @@
 #   1. Faz git fetch + merge --ff-only de origin/main.
 #   2. Analisa o diff para evitar rebuilds desnecessários:
 #      - Só mudou prototipo-front/dist/: Nginx serve na hora (0s, sem restart).
-#      - Mudou apenas código Python em agent/: `docker compose restart backend` (~2s).
-#      - Mudou agent/Dockerfile, agent/requirements.txt ou docker-compose.yml: rebuild com BuildKit.
+#      - Mudou apenas código Python em backend/: `docker compose restart backend` (~2s).
+#      - Mudou backend/Dockerfile ou backend/requirements.txt: rebuild com BuildKit.
+#      - Mudou docker-compose.yml: recria containers sem rebuild.
 #      - Mudou prototipo-front/nginx.conf: recarrega/reinicia o frontend.
 #   3. Antes de reiniciar o backend, consulta /health dentro do container: se houver
 #      chamadas de voz ativas, aguarda encerrarem (até MAX_WAIT_MIN minutos).
@@ -77,11 +78,11 @@ if [ "$before" != "$target" ]; then
 
   # Decide a ação mínima necessária para evitar rebuilds lentos
   new_action="none"
-  if echo "$changed_files" | grep -Eq '^(agent/Dockerfile|agent/requirements\.txt)$'; then
+  if echo "$changed_files" | grep -Eq '^(backend/Dockerfile|backend/requirements\.txt)$'; then
     new_action="rebuild"
   elif echo "$changed_files" | grep -q '^docker-compose\.yml$'; then
     new_action="recreate"
-  elif echo "$changed_files" | grep -q '^agent/'; then
+  elif echo "$changed_files" | grep -q '^backend/'; then
     new_action="restart-backend"
   fi
 

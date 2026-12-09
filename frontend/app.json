@@ -1,0 +1,35 @@
+{
+  "expo": {
+    "name": "AcessiBus",
+    "slug": "acessibus",
+    "version": "1.8.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "org.acessibus.app",
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "O AcessiBus usa o microfone para conversar por voz sobre rotas e horários de ônibus.",
+        "NSLocationWhenInUseUsageDescription": "O AcessiBus usa sua localização para encontrar o ponto de ônibus mais próximo e avisar a hora de descer.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "O AcessiBus acompanha sua viagem mesmo com a tela bloqueada para avisar o momento exato do desembarque."
+      }
+    },
+    "android": {
+      "package": "org.acessibus.app",
+      "permissions": [
+        "RECORD_AUDIO",
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_LOCATION",
+        "VIBRATE"
+      ]
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "single"
+    }
+  }
+}

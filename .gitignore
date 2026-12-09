@@ -3,16 +3,17 @@ __pycache__
 **/__pycache__/
 *.pyc
 *.log
-/backend-acessibus/google-credentials.json
 .venv
 **/.venv/
 sessions/
 node_modules/
 **/node_modules/
 .adk
+.vscode/
+.expo/
+**/.expo/
 linvenv
 **/linvenv/
 users.json
 data/
-apresentacao/
 

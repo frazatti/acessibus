@@ -4,6 +4,17 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.8.0] - 2026-12-08
+
+### Changed
+- **Reorganização estrutural do repositório** (histórico anterior preservado na branch `legacy`):
+  - Backend ativo movido de `agent/` para `backend/` (FastAPI + ADK + SQLite WAL + `/admin/`), com atualização de `docker-compose.yml`, `.github/workflows/ci.yml`, `deploy/auto-update.sh`, `start.ps1` e `AGENTS.md`.
+  - Removidas pastas legadas sem uso (`backend/` antigo Node/Prisma, `frontend/` antigo, `frontend-acessibus/` e `apresentacao/`).
+  - Mantido `prototipo-front/` como versão web provisória em produção na VM.
+
+### Added
+- **Scaffold do novo `frontend/` em Expo (React Native + `react-native-web` + TypeScript):** estrutura pronta para o porte unificado (Android APK, iOS e Web) com separação de módulos por plataforma (`audio.{web,native}.ts` e `location.{web,native}.ts`).
+
 ## [1.7.5] - 2026-12-08
 
 ### Fixed

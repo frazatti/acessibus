@@ -5,7 +5,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$AgentDir = Join-Path $RootDir "agent"
+$BackendDir = Join-Path $RootDir "backend"
 $FrontDir = Join-Path $RootDir "prototipo-front"
 $EnvFile = Join-Path $RootDir ".env"
 
@@ -39,10 +39,10 @@ if ($Docker) {
 }
 
 # --- Modo Desenvolvimento Local ---
-$VenvPython = Join-Path $AgentDir ".venv\Scripts\python.exe"
+$VenvPython = Join-Path $BackendDir ".venv\Scripts\python.exe"
 if (-not (Test-Path $VenvPython)) {
-    Write-Host "[Setup] Criando ambiente virtual Python em agent\.venv..." -ForegroundColor Yellow
-    Push-Location $AgentDir
+    Write-Host "[Setup] Criando ambiente virtual Python em backend\.venv..." -ForegroundColor Yellow
+    Push-Location $BackendDir
     try {
         python -m venv .venv
         if ($LASTEXITCODE -ne 0) {
@@ -57,7 +57,7 @@ if (-not $RemoteApi) {
     & $VenvPython -m pip show uvicorn *> $null
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[Setup] Instalando dependencias do backend..." -ForegroundColor Yellow
-        & $VenvPython -m pip install -r (Join-Path $AgentDir "requirements.txt")
+        & $VenvPython -m pip install -r (Join-Path $BackendDir "requirements.txt")
         if ($LASTEXITCODE -ne 0) {
             throw "Falha ao instalar as dependencias do backend."
         }
@@ -81,7 +81,7 @@ try {
         Write-Host "[1/2] Iniciando backend FastAPI (porta 8000)..." -ForegroundColor Green
         $backendProc = Start-Process -FilePath $VenvPython `
             -ArgumentList "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--reload" `
-            -WorkingDirectory $AgentDir `
+            -WorkingDirectory $BackendDir `
             -PassThru
 
         $env:VITE_API_TARGET = "http://127.0.0.1:8000"

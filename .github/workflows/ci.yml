@@ -48,19 +48,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Validar sintaxe Python (agent/)
+      - name: Validar sintaxe Python (backend/)
         run: |
           python -m py_compile \
-            agent/main.py \
-            agent/models.py \
-            agent/acessibus/agent.py \
-            agent/modules/admin.py \
-            agent/modules/db.py \
-            agent/modules/favorites.py \
-            agent/modules/maps_cache.py \
-            agent/modules/runner.py \
-            agent/modules/persistence.py \
-            agent/modules/urbes.py
+            backend/main.py \
+            backend/models.py \
+            backend/acessibus/agent.py \
+            backend/modules/admin.py \
+            backend/modules/db.py \
+            backend/modules/favorites.py \
+            backend/modules/maps_cache.py \
+            backend/modules/runner.py \
+            backend/modules/persistence.py \
+            backend/modules/urbes.py
       - name: Validar sintaxe dos scripts de deploy (bash -n)
         run: |
           bash -n deploy/auto-update.sh
@@ -76,11 +76,11 @@ jobs:
           GOOGLE_MAPS_KEY=dummy GOOGLE_API_KEY=dummy DOMAIN=example.com \
             docker compose config --quiet
       - uses: docker/setup-buildx-action@v3
-      - name: Validar build do agent/Dockerfile (com cache GHA)
+      - name: Validar build do backend/Dockerfile (com cache GHA)
         uses: docker/build-push-action@v6
         with:
-          context: ./agent
-          file: ./agent/Dockerfile
+          context: ./backend
+          file: ./backend/Dockerfile
           push: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
