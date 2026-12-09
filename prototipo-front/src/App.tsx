@@ -21,12 +21,17 @@ function createConversationId() {
 export default function App() {
   const [screen, setScreen] = useState<AppScreen>('audio');
   const mainRef = useRef<HTMLElement>(null);
+  const screenHeadingRef = useRef<HTMLHeadingElement>(null);
+  const chatInputRef = useRef<HTMLInputElement>(null);
+  const newChatBtnRef = useRef<HTMLButtonElement>(null);
+  const confirmationRef = useRef<HTMLDialogElement>(null);
 
   // Áudio States
   const [isRecording, setIsRecording] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const isMutedRef = useRef(false);
   const [audioStatus, setAudioStatus] = useState("");
+  const [microphoneError, setMicrophoneError] = useState("");
 
   useEffect(() => {
     isMutedRef.current = isMuted;
@@ -34,6 +39,7 @@ export default function App() {
 
   // Chat States
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const latestMessage = messages[messages.length - 1];
   const [chatInput, setChatInput] = useState("");
   const [isTyping, setIsTyping] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -155,7 +161,7 @@ export default function App() {
   }, [messages, isTyping, screen]);
 
   useEffect(() => {
-    if (isAuthenticated) mainRef.current?.focus();
+    if (isAuthenticated) (chatInputRef.current ?? screenHeadingRef.current ?? mainRef.current)?.focus();
     else if (focusLoginRef.current) {
       loginHeadingRef.current?.focus();
       focusLoginRef.current = false;
@@ -383,6 +389,11 @@ export default function App() {
 
   const startRecording = async () => {
     if (audioContextRef.current) return;
+    setMicrophoneError("");
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+      setMicrophoneError("O microfone está indisponível. Você pode usar a aba Chat.");
+      return;
+    }
     let startingContext: AudioContext | undefined;
     try {
       const AudioCtx = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -473,7 +484,7 @@ export default function App() {
         lastVoiceActivityRef.current = Date.now();
         silenceFramesToSendRef.current = 6;
         confirmMicrophone(true);
-        setAudioStatus("Ouvindo... Solte ou toque novamente no microfone para enviar");
+        setAudioStatus("Ouvindo");
         socket.send("START");
 
         const source = audioContext.createMediaStreamSource(stream);
@@ -591,8 +602,8 @@ export default function App() {
       };
 
       socket.onerror = () => {
-        setAudioStatus("Erro na conexão com o assistente");
         stopRecording();
+        setMicrophoneError("Erro na conexão com o assistente.");
       };
 
       socket.onclose = () => {
@@ -603,7 +614,7 @@ export default function App() {
       console.error(err);
       if (!startingContext || audioContextRef.current === startingContext) {
         stopRecording();
-        setAudioStatus("Erro ao acessar o microfone. Verifique as permissões.");
+        setMicrophoneError("Não foi possível iniciar a voz. Confira a permissão do microfone ou use a aba Chat.");
       }
     }
   };
@@ -646,6 +657,26 @@ export default function App() {
     setCredentials(current => ({ ...current, sessionId: createConversationId() }));
   }
 
+  const hasConversationToConfirm = messages.length > 0 || chatInput.trim().length > 0 || isRecording;
+
+  function startNewConversation() {
+    resetConversation();
+    setAnnouncement('');
+    requestAnimationFrame(() => {
+      setAnnouncement('Nova conversa pronta.');
+      chatInputRef.current?.focus();
+    });
+  }
+
+  function handleNewConversationClick() {
+    if (hasConversationToConfirm) {
+      newChatBtnRef.current?.focus();
+      confirmationRef.current?.showModal();
+    } else {
+      startNewConversation();
+    }
+  }
+
   async function logout() {
     stopRecording();
     const response = await fetch('/api/logout', { method: 'POST' });
@@ -675,8 +706,7 @@ export default function App() {
     tone.stop(end);
   }
 
-  // Alterna fala por toque/clique simples (100% compatível com TalkBack e VoiceOver)
-  // + suporte opcional a Push-to-Talk (segurar >= 350ms e soltar para enviar)
+  // Alterna a fala pelo botão e oferece Push-to-Talk opcional.
   const beginSpeakingTurn = () => {
     clearPlaybackQueue();
     isMutedRef.current = false;
@@ -684,7 +714,7 @@ export default function App() {
     confirmMicrophone(true);
     lastVoiceActivityRef.current = Date.now();
     silenceFramesToSendRef.current = 6;
-    setAudioStatus("Ouvindo... Solte ou toque novamente no microfone para enviar");
+    setAudioStatus("Ouvindo");
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send("START");
     }
@@ -696,7 +726,7 @@ export default function App() {
     confirmMicrophone(false);
     lastVoiceActivityRef.current = Date.now();
     silenceFramesToSendRef.current = 6;
-    setAudioStatus("Enviado. Aguardando resposta ou toque/segure para falar novamente");
+    setAudioStatus("Microfone pausado");
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send("END");
     }
@@ -736,7 +766,7 @@ export default function App() {
     }
 
     // No iOS/Safari, solicita permissão da bússola dentro do gesto do usuário
-    const DeviceOrientationWithPerm = DeviceOrientationEvent as unknown as {
+    const DeviceOrientationWithPerm = window.DeviceOrientationEvent as unknown as {
       requestPermission?: () => Promise<string>;
     };
     if (typeof DeviceOrientationWithPerm?.requestPermission === 'function') {
@@ -812,7 +842,7 @@ export default function App() {
     const timer = setInterval(() => {
       if (isMutedRef.current && Date.now() - lastVoiceActivityRef.current >= IDLE_MS) {
         stopRecordingRef.current();
-        setAudioStatus("Chamada encerrada por inatividade. Toque no microfone para falar.");
+        setAudioStatus("Chamada encerrada por inatividade.");
       }
     }, 30000);
     return () => clearInterval(timer);
@@ -1000,29 +1030,6 @@ export default function App() {
             loginError={loginError}
             isLoggingIn={isLoggingIn}
           />
-
-          <div className="auth-utility-bar" role="region" aria-label="Preferências de exibição">
-            <button
-              type="button"
-              className="utility-btn"
-              onClick={toggleTheme}
-              aria-label={isDarkMode ? "Mudar para tema claro" : "Mudar para tema escuro"}
-              aria-pressed={isDarkMode}
-              title={isDarkMode ? "Mudar para tema claro" : "Mudar para tema escuro"}
-            >
-              {isDarkMode ? (
-                <>
-                  <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 7c-2.76 0-5 2.24-5 5s2.24 5 5 5 5-2.24 5-5-2.24-5-5-5zM2 13h2c.55 0 1-.45 1-1s-.45-1-1-1H2c-.55 0-1 .45-1 1s.45 1 1 1zm18 0h2c.55 0 1-.45 1-1s-.45-1-1-1h-2c-.55 0-1 .45-1 1s.45 1 1 1zM11 2v2c0 .55.45 1 1 1s1-.45 1-1V2c0-.55-.45-1-1-1s-1 .45-1 1zm0 18v2c0 .55.45 1 1 1s1-.45 1-1v-2c0-.55-.45-1-1-1s-1 .45-1 1z" /></svg>
-                  <span className="utility-btn-label">Claro</span>
-                </>
-              ) : (
-                <>
-                  <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3c-4.97 0-9 4.03-9 9s4.03 9 9 9 9-4.03 9-9c0-.46-.04-.92-.1-1.36-.98 1.37-2.58 2.26-4.4 2.26-3.03 0-5.5-2.47-5.5-5.5 0-1.82.89-3.42 2.26-4.4C12.92 3.04 12.46 3 12 3z" /></svg>
-                  <span className="utility-btn-label">Escuro</span>
-                </>
-              )}
-            </button>
-          </div>
         </main>
         <AppVersion />
       </div>
@@ -1030,18 +1037,16 @@ export default function App() {
   }
 
   const isListening = isRecording && !isMuted;
-  const micAriaLabel = !isRecording
-    ? "Iniciar conversa por voz com o AcessiBus"
-    : isMuted
-      ? "Voltar a falar com o AcessiBus"
-      : "Parar de falar e enviar ao AcessiBus";
+  const micAriaLabel = isRecording
+    ? "Microfone"
+    : "Iniciar conversa por voz com o AcessiBus";
 
   return (
     <div className="app-container">
       <a href="#main-content" className="skip-link">Pular para o conteúdo principal</a>
       {/* Header */}
       <header className="header">
-        <AcessiBusLogo className="header-logo" />
+        <AcessiBusLogo className="header-logo" alt="Logotipo AcessiBus" />
 
         <div className="header-actions">
           <button
@@ -1066,13 +1071,17 @@ export default function App() {
         ref={mainRef}
         id="main-content"
         tabIndex={-1}
+        aria-label={screen === 'text' ? "Página de conversa por chat" : undefined}
         aria-labelledby="screen-title"
         className={screen === 'audio' ? 'main-content' : screen === 'text' ? 'chat-container' : 'screen-content'}
       >
         {screen === 'audio' && (
           <>
             <div className="voice-intro">
-              <h1 id="screen-title" className="voice-title">Assistente por voz</h1>
+              <h1 ref={screenHeadingRef} id="screen-title" className="voice-title" tabIndex={-1}>
+                <span className="sr-only">Página inicial. </span>
+                Assistente por voz
+              </h1>
               <p>Toque no microfone e pergunte, por exemplo: “Quando passa o próximo ônibus?”</p>
                 <div role="status" aria-live="polite">
                   {isRealGpsEnabled && hasGpsFix && currentPos.accuracy !== null && currentPos.accuracy > 50 ? gpsStatus : null}
@@ -1116,7 +1125,10 @@ export default function App() {
               </button>
             )}
 
-            <p className={audioStatus ? "status-text" : "sr-only"} role="status">
+            <p className={microphoneError ? "status-text" : "sr-only"} role="alert">
+              {microphoneError}
+            </p>
+            <p className={audioStatus ? "status-text" : "sr-only"}>
               {audioStatus}
             </p>
           </>
@@ -1127,8 +1139,7 @@ export default function App() {
             <div
               className="chat-messages"
               role="log"
-              aria-live="polite"
-              aria-relevant="additions"
+              aria-live="off"
               aria-label="Histórico de mensagens"
             >
               {messages.length === 0 && (
@@ -1152,7 +1163,7 @@ export default function App() {
                 </div>
               ))}
               {isTyping && (
-                <div className="chat-bubble agent" role="status" aria-label="AcessiBus está digitando">
+                <div className="chat-bubble agent" aria-hidden="true">
                   <div className="typing-indicator" aria-hidden="true">
                     <div className="typing-dot"></div>
                     <div className="typing-dot"></div>
@@ -1162,16 +1173,31 @@ export default function App() {
               )}
               <div ref={messagesEndRef} />
             </div>
+            <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+              {latestMessage?.sender === 'agent' && `AcessiBus respondeu: ${latestMessage.text}`}
+            </div>
 
             <form className="chat-input-area" onSubmit={sendMessage}>
-              <label htmlFor="chat-input" className="sr-only">
-                Digite sua mensagem para o AcessiBus
-              </label>
+              <label htmlFor="chat-input" className="chat-input-label">Escreva sua mensagem</label>
+              <button
+                ref={newChatBtnRef}
+                type="button"
+                className="chat-new-btn"
+                aria-label="Iniciar nova conversa"
+                aria-haspopup={hasConversationToConfirm ? "dialog" : undefined}
+                title="Iniciar nova conversa"
+                onClick={handleNewConversationClick}
+              >
+                <svg viewBox="0 0 24 24" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                  <path d="M12 7v6M9 10h6" />
+                </svg>
+              </button>
               <input
+                ref={chatInputRef}
                 id="chat-input"
                 type="text"
                 className="chat-input"
-                placeholder="Escreva sua mensagem..."
                 value={chatInput}
                 onChange={e => setChatInput(e.target.value)}
               />
@@ -1185,18 +1211,41 @@ export default function App() {
                 </svg>
               </button>
             </form>
+
+            <dialog
+              ref={confirmationRef}
+              className="conversation-confirmation"
+              aria-labelledby="conversation-confirmation-title"
+              aria-describedby="conversation-confirmation-warning"
+            >
+              <h2 id="conversation-confirmation-title">Iniciar nova conversa?</h2>
+              <p id="conversation-confirmation-warning">
+                As mensagens e o rascunho da conversa atual serão apagados. Se houver uma chamada ativa, ela será encerrada.
+              </p>
+              <form method="dialog" className="conversation-confirmation-actions">
+                <button type="submit" className="confirmation-cancel-btn">
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  className="confirmation-confirm-btn"
+                  onClick={() => {
+                    confirmationRef.current?.close();
+                    startNewConversation();
+                  }}
+                >
+                  Confirmar
+                </button>
+              </form>
+            </dialog>
           </>
         )}
         {screen === 'settings' && (
           <SettingsScreen
+            headingRef={screenHeadingRef}
             account={credentials}
             preferences={preferences}
             onChange={changePreferences}
-            onNewConversation={() => {
-              resetConversation();
-              setAnnouncement('Nova conversa pronta.');
-              setScreen('audio');
-            }}
             onLogout={logout}
             location={(
               <GpsSettings
@@ -1216,8 +1265,11 @@ export default function App() {
           />
         )}
       </main>
-      <p className="sr-only" role="status">{announcement}</p>
-      <AppNavigation screen={screen} onNavigate={setScreen} />
+      <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
+      <AppNavigation
+        screen={screen}
+        onNavigate={setScreen}
+      />
     </div>
   );
 }

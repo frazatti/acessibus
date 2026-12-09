@@ -1,17 +1,17 @@
-import { useState, type ReactNode } from 'react';
+import { useState, type ReactNode, type Ref } from 'react';
 import { AppVersion } from './AppVersion';
 import { textSizes, type Preferences } from '../preferences';
 
 interface SettingsScreenProps {
+  headingRef: Ref<HTMLHeadingElement>;
   account: { name: string; userId: string };
   preferences: Preferences;
   onChange: (values: Partial<Preferences>, announcement: string) => void;
-  onNewConversation: () => void;
   onLogout: () => Promise<void>;
   location: ReactNode;
 }
 
-export function SettingsScreen({ account, preferences, onChange, onNewConversation, onLogout, location }: SettingsScreenProps) {
+export function SettingsScreen({ headingRef, account, preferences, onChange, onLogout, location }: SettingsScreenProps) {
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState('');
 
@@ -28,7 +28,10 @@ export function SettingsScreen({ account, preferences, onChange, onNewConversati
 
   return (
     <div className="screen-layout settings-layout">
-      <h1 id="screen-title">Configurações</h1>
+      <h1 ref={headingRef} tabIndex={-1}>
+        <span id="screen-title">Configurações</span>
+        <span className="sr-only">. Para rolar para baixo e ver mais opções, deslize dois dedos para cima.</span>
+      </h1>
 
       <section className="settings-section" aria-labelledby="settings-account">
         <h2 id="settings-account">Conta</h2>
@@ -36,10 +39,6 @@ export function SettingsScreen({ account, preferences, onChange, onNewConversati
           <dt>Nome</dt><dd>{account.name}</dd>
           <dt>Usuário</dt><dd>{account.userId}</dd>
         </dl>
-        <button className="screen-back-btn" type="button" aria-describedby="new-conversation-help" onClick={onNewConversation}>
-          Iniciar nova conversa
-        </button>
-        <p id="new-conversation-help" className="helper-text">Limpa a conversa atual e encerra a chamada, se estiver ativa.</p>
       </section>
 
       <section className="settings-section" aria-labelledby="settings-accessibility">

@@ -4,6 +4,19 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.9.1] - 2026-12-08
+
+### Alterado
+
+- Direciona o foco para os títulos da tela inicial e de Configurações e para o campo de mensagem ao abrir o Chat.
+- Nomeia o logotipo, orienta a rolagem em Configurações e anuncia automaticamente as respostas do AcessiBus no Chat.
+- Move o início de uma nova conversa para o Chat e pede confirmação antes de apagar mensagens ou rascunhos ou encerrar uma chamada.
+- Ajusta a identidade visual e os controles do protótipo, com layout de voz mais compacto em janelas baixas.
+
+### Corrigido
+
+- Evita repetir a instrução do campo de mensagem e informa quando o microfone está indisponível.
+
 ## [1.9.0] - 2026-12-08
 
 ### Added
