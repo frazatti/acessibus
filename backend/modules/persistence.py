@@ -1,9 +1,9 @@
 import json
 import os
 import time
-from datetime import datetime
 from typing import Any, Dict, List
 from modules.db import connect, SESSIONS_DIR
+from modules.time_utils import now_br
 
 BASE_SESSIONS_DIR = SESSIONS_DIR
 
@@ -54,7 +54,7 @@ def _import_legacy_session(user_id: str, session_id: str) -> Dict[str, Any]:
                         session_id,
                         str(m.get("user", "")),
                         str(m.get("agent", "")),
-                        str(m.get("timestamp") or datetime.now().isoformat()),
+                        str(m.get("timestamp") or now_br().isoformat()),
                     ),
                 )
             conn.commit()
@@ -65,7 +65,7 @@ def _import_legacy_session(user_id: str, session_id: str) -> Dict[str, Any]:
 
 
 def save_interaction(user_id: str, session_id: str, user_msg: str, agent_msg: str, current_state: dict) -> None:
-    now_iso = datetime.now().isoformat()
+    now_iso = now_br().isoformat()
     now_ts = int(time.time())
     state_json = json.dumps(current_state or {}, ensure_ascii=False, default=str)
 

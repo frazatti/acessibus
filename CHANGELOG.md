@@ -4,6 +4,14 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.11.1] - 2026-12-09
+
+### Fixed
+- **Fuso horário no servidor/Docker (`America/Sao_Paulo`, UTC-3):** criado `backend/modules/time_utils.py` (`now_br` / `fromtimestamp_br` com fallback UTC-3 caso `tzdata` não exista na imagem slim) e adicionado `TZ=America/Sao_Paulo` no `docker-compose.yml`, corrigindo o desvio de +3 horas (UTC) nos horários da Urbes, lembretes, telemetria e backups.
+
+### Added
+- **Nova tool `obterDataHoraAtual` (`backend/acessibus/agent.py`):** informa ao agente a hora exata, data, dia da semana, tipo de dia Urbes e eventual feriado em Sorocaba/SP/Brasil.
+
 ## [1.11.0] - 2026-12-09
 
 ### Changed

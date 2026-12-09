@@ -8,6 +8,7 @@ services:
     dns:
       - 169.254.169.254
     environment:
+      - TZ=America/Sao_Paulo
       - GOOGLE_MAPS_KEY=${GOOGLE_MAPS_KEY}
       - GOOGLE_API_KEY=${GOOGLE_API_KEY}
       - TEXT_MODEL=${TEXT_MODEL:-gemini-2.5-flash}

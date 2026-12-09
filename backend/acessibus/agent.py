@@ -618,11 +618,12 @@ async def agendarLembreteSaida(
     """Agenda um lembrete de saída no scheduler do backend (custo zero de tokens). Pode calcular automaticamente pela tabela oficial da Urbes + caminhada."""
     from datetime import timedelta
     from modules.db import create_reminder_db
+    from modules.time_utils import now_br
 
     st = tool_context.state if (tool_context and hasattr(tool_context, "state")) else {}
     user_id = str(st.get("_user_id") or "admin")
     session_id = st.get("_session_id")
-    now_dt = datetime.now()
+    now_dt = now_br()
     line_clean = (linha or st.get("current_line") or "").strip()
     stop_clean = (ponto_embarque or st.get("boarding_stop_name") or "").strip()
     dep_hhmm = (horario_onibus or "").strip()
@@ -740,6 +741,34 @@ async def consultarClimaAtual(tool_context=None) -> dict:
     if not info:
         return {"disponivel": False, "erro": "Não foi possível consultar a previsão do tempo no momento."}
     return {"disponivel": True, **info}
+
+
+async def obterDataHoraAtual() -> dict:
+    """Retorna a data, hora exata, dia da semana e status de feriado no fuso horário de Brasília/Sorocaba (America/Sao_Paulo)."""
+    from modules.time_utils import now_br, DEFAULT_TZ_NAME
+    from modules.urbes import _get_current_day_key
+
+    dt = now_br()
+    dias_semana = [
+        "segunda-feira",
+        "terça-feira",
+        "quarta-feira",
+        "quinta-feira",
+        "sexta-feira",
+        "sábado",
+        "domingo",
+    ]
+    day_key, holiday_name = _get_current_day_key(dt)
+    res = {
+        "hora_atual": dt.strftime("%H:%M"),
+        "data_atual": dt.strftime("%d/%m/%Y"),
+        "dia_semana": dias_semana[dt.weekday()],
+        "tipo_dia_urbes": day_key,
+        "fuso_horario": f"{DEFAULT_TZ_NAME} (UTC-3)",
+    }
+    if holiday_name:
+        res["feriado"] = holiday_name
+    return res
 
 
 async def avancarProximaEtapa(tool_context=None) -> dict:
@@ -1059,7 +1088,8 @@ async def _enrich_transit_step_async(step: dict, client: httpx.AsyncClient) -> t
     try:
         from modules.db import get_empirical_segment_eta
         from modules.urbes import _get_current_day_key
-        now_local = datetime.now()
+        from modules.time_utils import now_br
+        now_local = now_br()
         day_type, _ = _get_current_day_key(now_local)
         emp = await asyncio.to_thread(
             get_empirical_segment_eta,
@@ -1330,7 +1360,8 @@ async def buscarHorarios(
 
     # 2. Fallback automático para Directions API (legado em threadpool)
     try:
-        dep_dt = horario_partida or datetime.now()
+        from modules.time_utils import now_br
+        dep_dt = horario_partida or now_br()
         origem_param = id_origem if "," in id_origem else f"place_id:{id_origem}"
         destino_param = id_destino if "," in id_destino else f"place_id:{id_destino}"
         print(f"[Directions Legacy] origem={origem_param} -> destino={destino_param}", flush=True)
@@ -1389,6 +1420,7 @@ async def buscarHorarios(
 
 
 COMMON_TOOLS = [
+    obterDataHoraAtual,
     obterLocalizacaoAtual,
     buscarHorarios,
     buscarPlaceId,
@@ -1430,6 +1462,7 @@ acessiBusTextAgent = Agent(
     - Se o usuário pedir para voltar de onde veio (ex: "como eu volto?", "me leva de volta"), use `planejarVolta`; se quiser ver viagens anteriores, use `listarViagensRecentes`.
     - Se o usuário pedir para agendar, consultar ou cancelar um lembrete de hora de sair (ex: "me avisa quando sair pro 52", "me avisa daqui a 15 minutos"), use `agendarLembreteSaida`, `listarLembretes` ou `cancelarLembrete`.
     - Se o usuário perguntar sobre o tempo ou se vai chover (ex: "vai chover?", "preciso de guarda-chuva?"), use `consultarClimaAtual`. Se `buscarHorarios` trouxer `alerta_clima`, dê um aviso curto e natural ao final da rota.
+    - Sempre que precisar saber a hora exata, o dia da semana ou se hoje é feriado (ex: "que horas são?", "o ônibus das 14h já passou?"), use `obterDataHoraAtual` — NUNCA chute o horário.
     - Dê as instruções em formato de Markdown usando **negrito** para destacar os nomes dos locais e ônibus.
     - Formate em bullet points curtos para facilitar a leitura.
 
@@ -1477,7 +1510,7 @@ acessiBusAudioAgent = Agent(
     - Sempre que a rota informar `referencia_embarque` ou `referencia_desembarque` (como um terminal ou local conhecido), fale esse ponto de referência junto com a rua, pois facilita muito para o passageiro se localizar.
     - Sempre que a rota trouxer `horarios_oficiais_urbes`, verifique se bate com o horário do Maps; se divergir, avise o passageiro com o horário oficial de saída da Urbes. Se houver `feriado`, avise que hoje é feriado e os ônibus seguem horário de domingo. Se houver `plataforma_urbes` ou `ponto_urbes`, diga a plataforma e o ponto no terminal.
     - Se a rota trouxer `alternativa`, cite rapidamente que há uma segunda opção (plano B) caso ele perca ou prefira outro ônibus.
-    - Use `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto, `avancarProximaEtapa` se o passageiro avisar que já pegou o próximo ônibus numa baldeação, `buscarHistoricoConversa` se precisarem relembrar algo falado antes na conversa, `salvarLocalFavorito` / `listarLocaisFavoritos` / `removerLocalFavorito` para favoritos por voz, `planejarVolta` / `listarViagensRecentes` para voltar de onde veio, `agendarLembreteSaida` / `listarLembretes` / `cancelarLembrete` para lembretes de saída, e `consultarClimaAtual` para previsão de chuva/tempo (e cite brevemente `alerta_clima` se vier na rota).
+    - Use `obterDataHoraAtual` sempre que precisar da hora exata, dia da semana ou feriado (nunca chute o horário), `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto, `avancarProximaEtapa` se o passageiro avisar que já pegou o próximo ônibus numa baldeação, `buscarHistoricoConversa` se precisarem relembrar algo falado antes na conversa, `salvarLocalFavorito` / `listarLocaisFavoritos` / `removerLocalFavorito` para favoritos por voz, `planejarVolta` / `listarViagensRecentes` para voltar de onde veio, `agendarLembreteSaida` / `listarLembretes` / `cancelarLembrete` para lembretes de saída, e `consultarClimaAtual` para previsão de chuva/tempo (e cite brevemente `alerta_clima` se vier na rota).
     """,
     tools=COMMON_TOOLS,
 )

@@ -8,8 +8,9 @@ import secrets
 import sqlite3
 import threading
 import time
-from datetime import date, datetime
+from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
+from modules.time_utils import fromtimestamp_br, now_br
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SESSIONS_DIR = os.path.join(BASE_DIR, "sessions")
@@ -497,7 +498,7 @@ def record_transit_observation(
     if not line or not b_stop or not a_stop:
         return False
 
-    day_date = datetime.now().strftime("%Y-%m-%d")
+    day_date = now_br().strftime("%Y-%m-%d")
     with connect() as conn:
         conn.execute(
             """
@@ -839,7 +840,7 @@ def create_reminder_db(
         "departure_time": (departure_time or "").strip()[:16],
         "message": msg,
         "trigger_at": trig,
-        "trigger_time_local": datetime.fromtimestamp(trig).strftime("%H:%M"),
+        "trigger_time_local": fromtimestamp_br(trig).strftime("%H:%M"),
         "status": "pending",
         "created_at": now,
     }
@@ -876,7 +877,7 @@ def list_reminders_db(user_id: str, status: str = "pending", limit: int = 20) ->
     result = []
     for r in rows:
         item = dict(r)
-        item["trigger_time_local"] = datetime.fromtimestamp(int(item["trigger_at"])).strftime("%H:%M")
+        item["trigger_time_local"] = fromtimestamp_br(int(item["trigger_at"])).strftime("%H:%M")
         result.append(item)
     return result
 

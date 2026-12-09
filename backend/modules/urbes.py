@@ -6,6 +6,7 @@ import time
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 import requests
+from modules.time_utils import now_br
 
 _cache_lock = threading.Lock()
 _cache_mem: Optional[Dict[str, Any]] = None
@@ -195,7 +196,7 @@ def get_holiday_name(d: date) -> Optional[str]:
 
 
 def _get_current_day_key(now: Optional[datetime] = None) -> Tuple[str, Optional[str]]:
-    dt = now or datetime.now()
+    dt = now or now_br()
     holiday = get_holiday_name(dt.date())
     if holiday:
         return "domingo", holiday
@@ -277,7 +278,7 @@ def get_urbes_line_schedule(linha: str, now: Optional[datetime] = None) -> Optio
             else:
                 return None
 
-    dt = now or datetime.now()
+    dt = now or now_br()
     day_key, holiday_name = _get_current_day_key(dt)
     ref_hhmm = dt.strftime("%H:%M")
     day_table = table.get(day_key) or {}

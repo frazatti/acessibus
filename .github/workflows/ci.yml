@@ -60,6 +60,7 @@ jobs:
             backend/modules/maps_cache.py \
             backend/modules/runner.py \
             backend/modules/persistence.py \
+            backend/modules/time_utils.py \
             backend/modules/urbes.py \
             backend/modules/weather.py
       - name: Validar sintaxe dos scripts de deploy (bash -n)

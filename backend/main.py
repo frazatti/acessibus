@@ -7,8 +7,8 @@ from starlette.background import BackgroundTask
 import tempfile
 import uvicorn
 import asyncio
-from datetime import datetime
 from modules import process_text_message, process_audio_stream, inject_mock_gps
+from modules.time_utils import now_br
 from modules.admin import (
     require_admin,
     record_audit,
@@ -331,7 +331,7 @@ async def admin_backup(request: Request):
     fd, tmp_path = tempfile.mkstemp(prefix="acessibus-backup-", suffix=".db")
     os.close(fd)
     create_backup_file(tmp_path)
-    filename = f"acessibus-backup-{datetime.now().strftime('%Y%m%d-%H%M')}.db"
+    filename = f"acessibus-backup-{now_br().strftime('%Y%m%d-%H%M')}.db"
     record_audit("backup-db", filename, ip)
     return FileResponse(
         tmp_path,
@@ -385,7 +385,7 @@ async def admin_telemetry_csv(request: Request):
             r["distance_m"] if r["distance_m"] is not None else "",
             r["day_date"],
         ])
-    filename = f"acessibus-telemetry-{datetime.now().strftime('%Y%m%d')}.csv"
+    filename = f"acessibus-telemetry-{now_br().strftime('%Y%m%d')}.csv"
     record_audit("export-telemetry-csv", f"{filename} ({len(rows)} linhas)", ip)
     return Response(
         content=buf.getvalue(),
@@ -888,7 +888,7 @@ async def update_position(request: Request, payload: PositionRequest):
                     if next_stage == 2 and active_state.get("boarded_at_ts") and not active_state.get("telemetry_recorded"):
                         try:
                             from modules.urbes import _get_current_day_key
-                            now_dt = datetime.now()
+                            now_dt = now_br()
                             day_type, _ = _get_current_day_key(now_dt)
                             actual_sec = int(time.time() - float(active_state["boarded_at_ts"]))
                             b_lat = active_state.get("boarding_lat")
