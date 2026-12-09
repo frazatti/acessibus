@@ -109,6 +109,11 @@ async function renderOverview() {
         <div class="kpi-value">${data.telemetry_samples ?? 0}</div>
         <div class="kpi-sub">${data.telemetry_lines ?? 0} linha(s) com tempos reais · Auth rotas: ${data.require_auth ? 'Obrigatório' : 'Opcional'}</div>
       </div>
+      <div class="card">
+        <div class="kpi-label">Latência Média (APIs)</div>
+        <div class="kpi-value" style="font-size:1.15rem">${data.latencies?.maps_routes?.count ? `${data.latencies.maps_routes.avg_ms} ms` : '—'}</div>
+        <div class="kpi-sub">Routes p95: ${data.latencies?.maps_routes?.p95_ms ?? 0} ms · Places: ${data.latencies?.maps_places?.avg_ms ?? 0} ms · Urbes: ${data.latencies?.urbes?.avg_ms ?? 0} ms</div>
+      </div>
     </div>
 
     <div class="card">
@@ -122,6 +127,7 @@ async function renderOverview() {
           ${data.require_auth ? 'Auth nas Rotas: Obrigatório' : 'Auth nas Rotas: Opcional'}
         </button>
         <button id="btn-backup-db" class="btn btn-primary" type="button">Baixar Backup (.db)</button>
+        <button id="btn-export-csv" class="btn" type="button">Exportar Telemetria (.csv)</button>
         <button id="btn-clear-cache" class="btn" type="button">Limpar Cache (Urbes + Maps)</button>
         <button id="btn-toggle-maint" class="btn btn-warning" type="button">
           ${data.maintenance ? 'Desativar Modo Manutenção' : 'Ativar Modo Manutenção'}
@@ -178,6 +184,30 @@ async function renderOverview() {
       a.remove();
       URL.revokeObjectURL(url);
       showToast(`Backup ${fname} baixado com sucesso.`);
+    } catch (e) {
+      showToast(e.message, true);
+    }
+  };
+
+  $('#btn-export-csv').onclick = async () => {
+    try {
+      const res = await fetch('./telemetry/csv', {
+        headers: { Authorization: `Bearer ${getToken()}` },
+      });
+      if (!res.ok) throw new Error(`Erro HTTP ${res.status} ao exportar CSV`);
+      const blob = await res.blob();
+      const cd = res.headers.get('content-disposition') || '';
+      const m = cd.match(/filename="?([^"]+)"?/i);
+      const fname = m ? m[1] : 'acessibus-telemetry.csv';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fname;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast(`CSV ${fname} exportado.`);
     } catch (e) {
       showToast(e.message, true);
     }

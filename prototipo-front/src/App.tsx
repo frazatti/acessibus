@@ -90,6 +90,17 @@ export default function App() {
   const nextPlayTimeRef = useRef<number>(0);
   const pttPressStartRef = useRef<number | null>(null);
   const pttSuppressClickRef = useRef<boolean>(false);
+  const pttSuppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const armSuppressClick = () => {
+    pttSuppressClickRef.current = true;
+    if (pttSuppressTimerRef.current) clearTimeout(pttSuppressTimerRef.current);
+    // Garante que um pointerdown sintético do TalkBack sem click subsequente nunca trave o próximo toque
+    pttSuppressTimerRef.current = setTimeout(() => {
+      pttSuppressClickRef.current = false;
+      pttSuppressTimerRef.current = null;
+    }, 450);
+  };
 
   const clearPlaybackQueue = () => {
     activeSourcesRef.current.forEach((src) => {
@@ -698,7 +709,7 @@ export default function App() {
 
     if (isRecording && isMutedRef.current) {
       beginSpeakingTurn();
-      pttSuppressClickRef.current = true;
+      armSuppressClick();
     }
   };
 
@@ -710,13 +721,17 @@ export default function App() {
     const heldMs = Date.now() - startedAt;
     if (heldMs >= 350 && isRecording && !isMutedRef.current) {
       endSpeakingTurn();
-      pttSuppressClickRef.current = true;
+      armSuppressClick();
     }
   };
 
   const handleMicToggle = () => {
     if (pttSuppressClickRef.current) {
       pttSuppressClickRef.current = false;
+      if (pttSuppressTimerRef.current) {
+        clearTimeout(pttSuppressTimerRef.current);
+        pttSuppressTimerRef.current = null;
+      }
       return;
     }
 
@@ -743,6 +758,49 @@ export default function App() {
 
   const handleMicToggleRef = useRef(handleMicToggle);
   handleMicToggleRef.current = handleMicToggle;
+
+  // Mantém a tela acordada durante a chamada de voz / viagem ativa (evita o celular pausar GPS e WebSocket)
+  useEffect(() => {
+    if (!isRecording) return;
+    type WakeLockSentinelLike = { release: () => Promise<void> };
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinelLike> };
+    };
+    if (!nav.wakeLock?.request) return;
+
+    let sentinel: WakeLockSentinelLike | null = null;
+    let cancelled = false;
+
+    const acquire = async () => {
+      try {
+        const s = await nav.wakeLock!.request('screen');
+        if (cancelled) {
+          await s.release().catch(() => {});
+        } else {
+          sentinel = s;
+        }
+      } catch {
+        // Ignorado se o navegador negar por economia de bateria
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && !cancelled) {
+        void acquire();
+      }
+    };
+
+    void acquire();
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (sentinel) {
+        void sentinel.release().catch(() => {});
+      }
+    };
+  }, [isRecording]);
 
   // Encerra sessão Live ociosa após 5 minutos sem atividade (economiza cota da API)
   const stopRecordingRef = useRef(stopRecording);

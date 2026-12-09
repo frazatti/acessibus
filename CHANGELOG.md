@@ -4,6 +4,17 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.9.0] - 2026-12-08
+
+### Added
+- **Screen Wake Lock + PWA instalável (`prototipo-front/public/manifest.webmanifest` + `App.tsx`):** mantém a tela acordada automaticamente durante chamadas/viagens ativas (evitando que o celular pause GPS e WebSocket) e permite instalar o AcessiBus na tela inicial em modo *standalone* sem barra do navegador atrapalhando o TalkBack.
+- **Alerta proativo de sentido contrário (`wrong_way_alert` em `backend/main.py`):** detecta logo após o embarque (`in_transit`, estágio 0) quando o ônibus se afasta continuamente `> 350 m` em relação à distância inicial do destino e avisa por voz para confirmar o sentido ou recalcular a rota.
+- **Métricas de latência (Maps/Urbes), Exportação CSV de Telemetria (`GET /admin/telemetry/csv`) e `healthcheck` no `docker-compose.yml`:** KPI de latência média/p95 e botão de download `.csv` no `/admin/` para análise de precisão na extensão UNISO/ASAC.
+- **Scheduler interno de lembretes de saída (`reminders` no SQLite + background loop de 15 s, custo zero de LLM):** endpoints REST (`GET/POST/DELETE /reminders/{userID}`) prontos para o futuro menu no frontend, entrega ao vivo se houver chamada de voz ativa, e 3 tools de voz/texto (`agendarLembreteSaida`, `listarLembretes`, `cancelarLembrete`) integradas aos horários oficiais da Urbes + tempo de caminhada.
+
+### Fixed
+- **Segurança do Push-to-Talk com TalkBack (`prototipo-front/src/App.tsx`):** timeout de segurança (450 ms) no `pttSuppressClickRef` para impedir que um `pointerdown` sintético sem `click` trave o toque duplo seguinte no TalkBack.
+
 ## [1.8.0] - 2026-12-08
 
 ### Changed

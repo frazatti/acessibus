@@ -235,12 +235,18 @@ def get_urbes_line_schedule(linha: str, now: Optional[datetime] = None) -> Optio
         source = "cache"
     else:
         try:
+            t0 = time.perf_counter()
             resp = requests.post(
                 URBES_URL,
                 data={"linha": line_value},
                 timeout=10,
                 headers={"User-Agent": USER_AGENT},
             )
+            try:
+                from modules.admin import record_latency
+                record_latency("urbes", (time.perf_counter() - t0) * 1000.0)
+            except Exception:
+                pass
             if resp.status_code != 200:
                 return None
             table = _parse_schedule_html(resp.text)

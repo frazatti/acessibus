@@ -45,6 +45,30 @@ MANAGED_ENV_KEYS = {
 
 _admin_fails: Dict[str, Any] = {"count": 0, "reset_at": 0.0}
 _app_logs: deque = deque(maxlen=150)
+_latencies: Dict[str, deque] = {
+    "maps_routes": deque(maxlen=60),
+    "maps_places": deque(maxlen=60),
+    "urbes": deque(maxlen=60),
+}
+
+
+def record_latency(service: str, ms: float) -> None:
+    if service not in _latencies or ms < 0:
+        return
+    _latencies[service].append(float(ms))
+
+
+def get_latency_stats() -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for svc, buf in _latencies.items():
+        if not buf:
+            out[svc] = {"count": 0, "avg_ms": 0, "p95_ms": 0}
+            continue
+        ordered = sorted(buf)
+        avg = int(round(sum(ordered) / len(ordered)))
+        p95_idx = min(len(ordered) - 1, int(round(0.95 * (len(ordered) - 1))))
+        out[svc] = {"count": len(ordered), "avg_ms": avg, "p95_ms": int(round(ordered[p95_idx]))}
+    return out
 
 
 def record_app_log(level: str, source: str, message: str) -> None:

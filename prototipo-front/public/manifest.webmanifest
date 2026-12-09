@@ -1,0 +1,26 @@
+{
+  "name": "AcessiBus — Transporte Público Acessível",
+  "short_name": "AcessiBus",
+  "description": "Assistente de voz em tempo real para autonomia de pessoas com deficiência visual no transporte público.",
+  "lang": "pt-BR",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#050B1B",
+  "background_color": "#050B1B",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/favicon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

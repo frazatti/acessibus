@@ -1,4 +1,6 @@
 from contextlib import asynccontextmanager
+import csv
+import io
 from fastapi import FastAPI, WebSocket, Request, Response, HTTPException
 from fastapi.responses import FileResponse, RedirectResponse
 from starlette.background import BackgroundTask
@@ -14,6 +16,7 @@ from modules.admin import (
     record_app_log,
     list_app_logs,
     install_log_capture,
+    get_latency_stats,
     get_managed_env_view,
     save_runtime_env,
     is_maintenance_mode,
@@ -34,11 +37,15 @@ from modules.admin import (
     delete_user,
 )
 from modules.db import (
+    cancel_reminder_db,
     count_persisted_sessions_db,
     create_auth_token,
     create_backup_file,
+    create_reminder_db,
     get_telemetry_summary,
     init_db,
+    list_reminders_db,
+    pop_due_reminders_db,
     prune_old_sessions_db,
     record_transit_observation,
     save_session_state_only,
@@ -62,14 +69,51 @@ _pruned = prune_old_sessions_db(days=30)
 record_app_log("INFO", "startup", f"Backend AcessiBus iniciado (SQLite WAL ativo; {_pruned} sessões antigas limpas).")
 
 
+async def _reminder_scheduler_loop():
+    """Scheduler leve em background (0 tokens de LLM): dispara lembretes vencidos a cada 15s."""
+    while True:
+        try:
+            due_list = await asyncio.to_thread(pop_due_reminders_db)
+            if due_list:
+                from modules.runner import active_audio_sessions, active_sessions
+                for rem in due_list:
+                    delivered_live = False
+                    target_sid = rem.get("session_id")
+                    if target_sid and target_sid in active_audio_sessions:
+                        delivered_live = await inject_mock_gps(target_sid, f"Lembrete de saída: {rem['message']}")
+                    else:
+                        # Procura qualquer sessão de áudio ativa pertencente ao mesmo usuário
+                        for sid, sess in list(active_sessions.items()):
+                            st = sess.state if sess and sess.state else {}
+                            if str(st.get("_user_id") or "") == str(rem["user_id"]) and sid in active_audio_sessions:
+                                delivered_live = await inject_mock_gps(sid, f"Lembrete de saída: {rem['message']}")
+                                if delivered_live:
+                                    break
+                    status_txt = "entregue na voz ativa" if delivered_live else "marcado como disparado (pronto p/ notificação/polling)"
+                    record_app_log("INFO", "reminder", f"Lembrete #{rem['id']} ({rem['user_id']}): {rem['message'][:120]} [{status_txt}]")
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"[Scheduler] Erro ao verificar lembretes: {e}", flush=True)
+        await asyncio.sleep(15)
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    yield
+    scheduler_task = asyncio.create_task(_reminder_scheduler_loop())
     try:
-        from acessibus.agent import aclose_http_client
-        await aclose_http_client()
-    except Exception:
-        pass
+        yield
+    finally:
+        scheduler_task.cancel()
+        try:
+            await scheduler_task
+        except asyncio.CancelledError:
+            pass
+        try:
+            from acessibus.agent import aclose_http_client
+            await aclose_http_client()
+        except Exception:
+            pass
 
 
 # Define que o limitador de requisições rastreará o IP dos usuários
@@ -152,6 +196,7 @@ async def admin_overview(request: Request):
         "users_count": len(list_users()),
         "telemetry_samples": telemetry["total_samples"],
         "telemetry_lines": telemetry["distinct_lines"],
+        "latencies": get_latency_stats(),
         "text_model": os.getenv("TEXT_MODEL", "gemini-2.5-flash"),
         "audio_model": os.getenv("AUDIO_MODEL", "gemini-3.1-flash-live-preview"),
         "maps_cache": get_cache_stats(),
@@ -301,6 +346,42 @@ async def admin_telemetry(request: Request):
     return get_telemetry_summary()
 
 
+@app.get("/admin/telemetry/csv")
+async def admin_telemetry_csv(request: Request):
+    ip = require_admin(request)
+    from modules.db import connect as db_connect
+    with db_connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT line_code, boarding_stop, arrival_stop, day_type, hour_bucket,
+                   predicted_sec, actual_sec, distance_m, day_date
+            FROM transit_telemetry
+            ORDER BY id DESC LIMIT 5000
+            """
+        ).fetchall()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "line_code", "boarding_stop", "arrival_stop", "day_type", "hour_bucket",
+        "predicted_sec", "actual_sec", "distance_m", "day_date",
+    ])
+    for r in rows:
+        writer.writerow([
+            r["line_code"], r["boarding_stop"], r["arrival_stop"], r["day_type"], r["hour_bucket"],
+            r["predicted_sec"] if r["predicted_sec"] is not None else "",
+            r["actual_sec"],
+            r["distance_m"] if r["distance_m"] is not None else "",
+            r["day_date"],
+        ])
+    filename = f"acessibus-telemetry-{datetime.now().strftime('%Y%m%d')}.csv"
+    record_audit("export-telemetry-csv", f"{filename} ({len(rows)} linhas)", ip)
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @app.post("/admin/restart")
 async def admin_restart(request: Request):
     ip = require_admin(request)
@@ -365,6 +446,57 @@ async def remove_favorite(request: Request, userID: str, alias: str):
     removed = delete_favorite(userID, alias)
     if not removed:
         raise HTTPException(status_code=404, detail="Favorito não encontrado.")
+    return {"ok": True}
+
+
+# ============================================================================
+# API de Lembretes / Scheduler Interno (SQLite em sessions/acessibus.db)
+# ============================================================================
+class ReminderCreateRequest(BaseModel):
+    message: str
+    trigger_at: Optional[int] = None
+    minutes_from_now: Optional[int] = None
+    line_code: str = ""
+    stop_name: str = ""
+    departure_time: str = ""
+    session_id: Optional[str] = None
+
+
+@app.get("/reminders/{userID}")
+async def get_reminders(request: Request, userID: str, status: str = "pending"):
+    maybe_require_user_token(request, expected_user_id=userID)
+    return {"reminders": list_reminders_db(userID, status=status)}
+
+
+@app.post("/reminders/{userID}")
+async def create_reminder(request: Request, userID: str, payload: ReminderCreateRequest):
+    maybe_require_user_token(request, expected_user_id=userID)
+    trig = payload.trigger_at
+    if trig is None:
+        if payload.minutes_from_now is None or payload.minutes_from_now < 1:
+            raise HTTPException(status_code=400, detail="Informe trigger_at (epoch) ou minutes_from_now (>= 1).")
+        trig = int(time.time()) + int(payload.minutes_from_now) * 60
+    try:
+        created = create_reminder_db(
+            user_id=userID,
+            trigger_at=trig,
+            message=payload.message,
+            session_id=payload.session_id,
+            line_code=payload.line_code,
+            stop_name=payload.stop_name,
+            departure_time=payload.departure_time,
+        )
+        return {"ok": True, "reminder": created}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/reminders/{userID}/{reminder_id}")
+async def cancel_reminder(request: Request, userID: str, reminder_id: int):
+    maybe_require_user_token(request, expected_user_id=userID)
+    removed = cancel_reminder_db(userID, reminder_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Lembrete pendente não encontrado.")
     return {"ok": True}
 
 
@@ -625,8 +757,30 @@ async def update_position(request: Request, payload: PositionRequest):
             if (b_alerted and dist_boarding > 80.0) or (speed_ms >= 4.5 and dist_boarding > 60.0):
                 active_state["trip_phase"] = "in_transit"
                 active_state["boarded_at_ts"] = time.time()
+                active_state["boarded_dist_to_target"] = distancia
+                active_state["last_dist_to_target"] = distancia
+                active_state["wrong_way_streak"] = 0
                 save_session_state_only(payload.userID, payload.sessionID, active_state)
                 record_app_log("INFO", "gps-boarding", f"{payload.sessionID}: embarque detectado (vel={speed_kmh} km/h, dist_emb={int(dist_boarding)}m)")
+
+    # Registra distância inicial em trânsito e rastreia afastamento contínuo (ônibus no sentido contrário)
+    wrong_way_triggered = False
+    if active_state is not None and active_state.get("trip_phase") == "in_transit":
+        if active_state.get("boarded_dist_to_target") is None:
+            active_state["boarded_dist_to_target"] = distancia
+        last_d = active_state.get("last_dist_to_target")
+        if last_d is not None and distancia > float(last_d) + 25.0:
+            active_state["wrong_way_streak"] = int(active_state.get("wrong_way_streak", 0)) + 1
+        elif last_d is not None and distancia < float(last_d) - 10.0:
+            active_state["wrong_way_streak"] = 0
+        active_state["last_dist_to_target"] = distancia
+        if (
+            int(active_state.get("alert_stage", 0)) == 0
+            and not bool(active_state.get("wrong_way_alerted"))
+            and int(active_state.get("wrong_way_streak", 0)) >= 2
+            and distancia > float(active_state["boarded_dist_to_target"]) + 350.0
+        ):
+            wrong_way_triggered = True
 
     # Atualiza menor distância já observada para detectar "passou do ponto"
     prev_min = active_state.get("min_distance_seen") if active_state is not None else None
@@ -668,7 +822,16 @@ async def update_position(request: Request, payload: PositionRequest):
 
     # Detecção de "passou do ponto": já entrou na zona de aproximação e agora está se afastando > 120m do mínimo
     overshoot_alerted = bool(active_state.get("overshoot_alerted")) if active_state is not None else False
-    if (
+    if wrong_way_triggered:
+        cur_line = (active_state.get("current_line") or "") if active_state is not None else ""
+        linha_txt = f" da linha {cur_line}" if cur_line else ""
+        msg = (
+            f"Atenção! Parece que o ônibus está se afastando do seu ponto de descida ({target_stop_name}), "
+            f"agora a cerca de {int(distancia)} metros. "
+            f"Confirme se você está no sentido certo{linha_txt} ou quer que eu recalcule a rota?"
+        )
+        event_kind = "wrong_way_alert"
+    elif (
         current_stage >= 1
         and not overshoot_alerted
         and not (current_stage == 2 and has_next_leg)
@@ -705,6 +868,8 @@ async def update_position(request: Request, payload: PositionRequest):
             if active_state is not None:
                 if event_kind == "overshoot_alert":
                     active_state["overshoot_alerted"] = True
+                elif event_kind == "wrong_way_alert":
+                    active_state["wrong_way_alerted"] = True
                 else:
                     active_state["alert_stage"] = next_stage
                     # Ao chegar no ponto de descida (estágio 2), registra telemetria anonimizada do tempo real da viagem

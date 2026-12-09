@@ -302,6 +302,7 @@ async def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
                 }
             }
 
+        t0 = time.perf_counter()
         resp = await _get_http_client().post(
             "https://places.googleapis.com/v1/places:searchText",
             headers={
@@ -312,6 +313,8 @@ async def buscarPlaceId(endereco: str, tool_context=None) -> Optional[str]:
             json=payload,
             timeout=10.0,
         )
+        from modules.admin import record_latency
+        record_latency("maps_places", (time.perf_counter() - t0) * 1000.0)
         if resp.status_code == 200:
             places = resp.json().get("places") or []
             if places and places[0].get("id"):
@@ -432,6 +435,10 @@ def _apply_leg_to_state(state: dict, leg: dict, leg_index: int) -> None:
     state["alert_stage"] = 0
     state["min_distance_seen"] = None
     state["overshoot_alerted"] = False
+    state["wrong_way_alerted"] = False
+    state["wrong_way_streak"] = 0
+    state["boarded_dist_to_target"] = None
+    state["last_dist_to_target"] = None
     state["boarding_arrived_alerted"] = False
     state["boarded_at_ts"] = None
     state["telemetry_recorded"] = False
@@ -597,6 +604,121 @@ async def planejarVolta(preferencia: str = "LESS_WALKING", tool_context=None) ->
     if isinstance(rota, dict):
         rota["volta_para"] = last.get("origin_label", "origem anterior")
     return rota
+
+
+async def agendarLembreteSaida(
+    linha: Optional[str] = None,
+    minutos_daqui: Optional[int] = None,
+    horario_onibus: Optional[str] = None,
+    minutos_antecedencia: int = 10,
+    ponto_embarque: Optional[str] = None,
+    mensagem: Optional[str] = None,
+    tool_context=None,
+) -> dict:
+    """Agenda um lembrete de saída no scheduler do backend (custo zero de tokens). Pode calcular automaticamente pela tabela oficial da Urbes + caminhada."""
+    from datetime import timedelta
+    from modules.db import create_reminder_db
+
+    st = tool_context.state if (tool_context and hasattr(tool_context, "state")) else {}
+    user_id = str(st.get("_user_id") or "admin")
+    session_id = st.get("_session_id")
+    now_dt = datetime.now()
+    line_clean = (linha or st.get("current_line") or "").strip()
+    stop_clean = (ponto_embarque or st.get("boarding_stop_name") or "").strip()
+    dep_hhmm = (horario_onibus or "").strip()
+
+    # Estima tempo de caminhada real se houver GPS + ponto de embarque na sessão
+    walk_min = None
+    if st.get("user_lat") and st.get("user_lng") and st.get("boarding_lat") and st.get("boarding_lng"):
+        w_info = await _compute_route_distance_eta_async(
+            float(st["user_lat"]), float(st["user_lng"]),
+            float(st["boarding_lat"]), float(st["boarding_lng"]),
+            travel_mode="WALK",
+        )
+        if w_info and w_info.get("duracao_segundos"):
+            walk_min = max(1, int(round(w_info["duracao_segundos"] / 60.0)))
+
+    lead_min = (walk_min + 4) if walk_min is not None else max(3, min(60, int(minutos_antecedencia or 10)))
+    trigger_dt = None
+
+    if minutos_daqui is not None and int(minutos_daqui) >= 1:
+        trigger_dt = now_dt + timedelta(minutes=int(minutos_daqui))
+    else:
+        # Se informou linha mas não horário, consulta próximas saídas oficiais da Urbes
+        candidate_times = []
+        if dep_hhmm:
+            candidate_times = [dep_hhmm]
+        elif line_clean:
+            from modules.urbes import get_urbes_line_schedule
+            sched = await asyncio.to_thread(get_urbes_line_schedule, line_clean, now_dt)
+            if sched and sched.get("proximas_saidas"):
+                line_clean = sched.get("linha") or line_clean
+                all_t = sorted({t for times in sched["proximas_saidas"].values() for t in times})
+                candidate_times = all_t
+
+        for hhmm in candidate_times:
+            try:
+                hh, mm = [int(x) for x in hhmm.split(":", 1)]
+                cand_dep = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                if cand_dep <= now_dt:
+                    cand_dep += timedelta(days=1)
+                cand_trig = cand_dep - timedelta(minutes=lead_min)
+                if cand_trig > now_dt + timedelta(seconds=30):
+                    trigger_dt = cand_trig
+                    dep_hhmm = hhmm
+                    break
+            except Exception:
+                continue
+
+    if trigger_dt is None:
+        return {
+            "ok": False,
+            "erro": "Não encontrei um horário futuro válido para agendar o lembrete. Informe em quantos minutos deseja ser avisado ou o horário do ônibus (ex: 14:30).",
+        }
+
+    msg_final = (mensagem or "").strip()
+    if not msg_final:
+        linha_txt = f" da linha {line_clean}" if line_clean else ""
+        ponto_txt = f" até {stop_clean}" if stop_clean else " até o ponto"
+        hor_txt = f" (saída prevista às {dep_hhmm})" if dep_hhmm else ""
+        msg_final = f"Hora de sair! Caminhe{ponto_txt} para pegar o ônibus{linha_txt}{hor_txt}."
+
+    try:
+        saved = await asyncio.to_thread(
+            create_reminder_db,
+            user_id=user_id,
+            trigger_at=int(trigger_dt.timestamp()),
+            message=msg_final,
+            session_id=str(session_id) if session_id else None,
+            line_code=line_clean,
+            stop_name=stop_clean,
+            departure_time=dep_hhmm,
+        )
+        return {
+            "ok": True,
+            "lembrete": saved,
+            "horario_aviso": saved["trigger_time_local"],
+            "horario_onibus": dep_hhmm or None,
+            "antecedencia_min": lead_min if dep_hhmm else None,
+        }
+    except Exception as e:
+        return {"ok": False, "erro": str(e)}
+
+
+async def listarLembretes(tool_context=None) -> dict:
+    """Lista os lembretes de saída pendentes agendados pelo usuário."""
+    user_id = str((tool_context.state.get("_user_id") if tool_context and hasattr(tool_context, "state") else None) or "admin")
+    from modules.db import list_reminders_db
+    items = await asyncio.to_thread(list_reminders_db, user_id, "pending")
+    return {"total": len(items), "lembretes": items}
+
+
+async def cancelarLembrete(lembrete_id: int, tool_context=None) -> dict:
+    """Cancela um lembrete de saída pendente pelo ID."""
+    user_id = str((tool_context.state.get("_user_id") if tool_context and hasattr(tool_context, "state") else None) or "admin")
+    from modules.db import cancel_reminder_db
+    ok = await asyncio.to_thread(cancel_reminder_db, user_id, int(lembrete_id))
+    return {"ok": ok, "lembrete_id": int(lembrete_id)}
 
 
 async def avancarProximaEtapa(tool_context=None) -> dict:
@@ -1046,6 +1168,7 @@ async def buscarHorarios(
         ])
 
         client = _get_http_client()
+        t0 = time.perf_counter()
         resp = await client.post(
             "https://routes.googleapis.com/directions/v2:computeRoutes",
             headers={
@@ -1056,6 +1179,8 @@ async def buscarHorarios(
             json=body,
             timeout=12.0,
         )
+        from modules.admin import record_latency
+        record_latency("maps_routes", (time.perf_counter() - t0) * 1000.0)
 
         if resp.status_code == 200:
             routes = resp.json().get("routes") or []
@@ -1231,6 +1356,9 @@ COMMON_TOOLS = [
     removerLocalFavorito,
     listarViagensRecentes,
     planejarVolta,
+    agendarLembreteSaida,
+    listarLembretes,
+    cancelarLembrete,
 ]
 
 acessiBusTextAgent = Agent(
@@ -1252,6 +1380,7 @@ acessiBusTextAgent = Agent(
     - Se o usuário perguntar sobre algo mencionado mais cedo na conversa que não esteja visível na janela recente, use `buscarHistoricoConversa`.
     - Se o usuário pedir para salvar, listar ou remover um local favorito (ex: "salva onde estou como Casa", "quais meus favoritos?"), use `salvarLocalFavorito`, `listarLocaisFavoritos` ou `removerLocalFavorito`.
     - Se o usuário pedir para voltar de onde veio (ex: "como eu volto?", "me leva de volta"), use `planejarVolta`; se quiser ver viagens anteriores, use `listarViagensRecentes`.
+    - Se o usuário pedir para agendar, consultar ou cancelar um lembrete de hora de sair (ex: "me avisa quando sair pro 52", "me avisa daqui a 15 minutos"), use `agendarLembreteSaida`, `listarLembretes` ou `cancelarLembrete`.
     - Dê as instruções em formato de Markdown usando **negrito** para destacar os nomes dos locais e ônibus.
     - Formate em bullet points curtos para facilitar a leitura.
 
@@ -1299,7 +1428,7 @@ acessiBusAudioAgent = Agent(
     - Sempre que a rota informar `referencia_embarque` ou `referencia_desembarque` (como um terminal ou local conhecido), fale esse ponto de referência junto com a rua, pois facilita muito para o passageiro se localizar.
     - Sempre que a rota trouxer `horarios_oficiais_urbes`, verifique se bate com o horário do Maps; se divergir, avise o passageiro com o horário oficial de saída da Urbes. Se houver `feriado`, avise que hoje é feriado e os ônibus seguem horário de domingo. Se houver `plataforma_urbes` ou `ponto_urbes`, diga a plataforma e o ponto no terminal.
     - Se a rota trouxer `alternativa`, cite rapidamente que há uma segunda opção (plano B) caso ele perca ou prefira outro ônibus.
-    - Use `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto, `avancarProximaEtapa` se o passageiro avisar que já pegou o próximo ônibus numa baldeação, `buscarHistoricoConversa` se precisarem relembrar algo falado antes na conversa, `salvarLocalFavorito` / `listarLocaisFavoritos` / `removerLocalFavorito` para favoritos por voz, e `planejarVolta` / `listarViagensRecentes` quando quiser voltar de onde veio.
+    - Use `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto, `avancarProximaEtapa` se o passageiro avisar que já pegou o próximo ônibus numa baldeação, `buscarHistoricoConversa` se precisarem relembrar algo falado antes na conversa, `salvarLocalFavorito` / `listarLocaisFavoritos` / `removerLocalFavorito` para favoritos por voz, `planejarVolta` / `listarViagensRecentes` para voltar de onde veio, e `agendarLembreteSaida` / `listarLembretes` / `cancelarLembrete` para lembretes de saída.
     """,
     tools=COMMON_TOOLS,
 )

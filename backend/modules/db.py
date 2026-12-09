@@ -174,6 +174,35 @@ def init_db() -> None:
                 ON recent_trips(user_id, id DESC)
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS reminders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    session_id TEXT,
+                    line_code TEXT,
+                    stop_name TEXT,
+                    departure_time TEXT,
+                    message TEXT NOT NULL,
+                    trigger_at INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at INTEGER NOT NULL,
+                    triggered_at INTEGER
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_reminders_due
+                ON reminders(status, trigger_at)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_reminders_user
+                ON reminders(user_id, status, trigger_at)
+                """
+            )
             _migrate_legacy_users(conn)
             conn.commit()
         _initialized = True
@@ -735,3 +764,135 @@ def list_recent_trips(user_id: str, limit: int = 5) -> List[Dict[str, Any]]:
 def get_last_trip(user_id: str) -> Optional[Dict[str, Any]]:
     trips = list_recent_trips(user_id, limit=1)
     return trips[0] if trips else None
+
+
+# ============================================================================
+# Lembretes Agendados / Scheduler Interno (SQLite, custo zero de LLM)
+# ============================================================================
+def create_reminder_db(
+    user_id: str,
+    trigger_at: int,
+    message: str,
+    session_id: Optional[str] = None,
+    line_code: str = "",
+    stop_name: str = "",
+    departure_time: str = "",
+) -> Dict[str, Any]:
+    uid = str(user_id or "").strip()
+    msg = (message or "").strip()[:320]
+    if not uid or not msg:
+        raise ValueError("Usuário e mensagem do lembrete são obrigatórios.")
+    now = int(time.time())
+    trig = int(trigger_at)
+    if trig < now - 5:
+        raise ValueError("O horário do lembrete precisa estar no futuro.")
+
+    with connect() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO reminders
+                (user_id, session_id, line_code, stop_name, departure_time, message, trigger_at, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            """,
+            (
+                uid,
+                str(session_id) if session_id else None,
+                (line_code or "").strip()[:24],
+                (stop_name or "").strip()[:140],
+                (departure_time or "").strip()[:16],
+                msg,
+                trig,
+                now,
+            ),
+        )
+        rem_id = cur.lastrowid
+        conn.commit()
+
+    return {
+        "id": rem_id,
+        "user_id": uid,
+        "session_id": session_id,
+        "line_code": (line_code or "").strip()[:24],
+        "stop_name": (stop_name or "").strip()[:140],
+        "departure_time": (departure_time or "").strip()[:16],
+        "message": msg,
+        "trigger_at": trig,
+        "trigger_time_local": datetime.fromtimestamp(trig).strftime("%H:%M"),
+        "status": "pending",
+        "created_at": now,
+    }
+
+
+def list_reminders_db(user_id: str, status: str = "pending", limit: int = 20) -> List[Dict[str, Any]]:
+    uid = str(user_id or "").strip()
+    max_items = max(1, min(50, int(limit or 20)))
+    st = (status or "pending").strip().lower()
+    with connect() as conn:
+        if st == "all":
+            rows = conn.execute(
+                """
+                SELECT id, user_id, session_id, line_code, stop_name, departure_time,
+                       message, trigger_at, status, created_at, triggered_at
+                FROM reminders
+                WHERE user_id = ? AND status != 'cancelled'
+                ORDER BY trigger_at DESC LIMIT ?
+                """,
+                (uid, max_items),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, user_id, session_id, line_code, stop_name, departure_time,
+                       message, trigger_at, status, created_at, triggered_at
+                FROM reminders
+                WHERE user_id = ? AND status = ?
+                ORDER BY trigger_at ASC LIMIT ?
+                """,
+                (uid, st, max_items),
+            ).fetchall()
+
+    result = []
+    for r in rows:
+        item = dict(r)
+        item["trigger_time_local"] = datetime.fromtimestamp(int(item["trigger_at"])).strftime("%H:%M")
+        result.append(item)
+    return result
+
+
+def cancel_reminder_db(user_id: str, reminder_id: int) -> bool:
+    with connect() as conn:
+        cur = conn.execute(
+            """
+            UPDATE reminders
+            SET status = 'cancelled'
+            WHERE id = ? AND user_id = ? AND status = 'pending'
+            """,
+            (int(reminder_id), str(user_id)),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def pop_due_reminders_db(now_ts: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Seleciona e marca como 'triggered' todos os lembretes vencidos (idempotente, sem disparo duplicado)."""
+    now = int(now_ts if now_ts is not None else time.time())
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, user_id, session_id, line_code, stop_name, departure_time, message, trigger_at
+            FROM reminders
+            WHERE status = 'pending' AND trigger_at <= ?
+            ORDER BY trigger_at ASC LIMIT 50
+            """,
+            (now,),
+        ).fetchall()
+        if not rows:
+            return []
+        ids = [int(r["id"]) for r in rows]
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(
+            f"UPDATE reminders SET status = 'triggered', triggered_at = ? WHERE id IN ({placeholders})",
+            [now, *ids],
+        )
+        conn.commit()
+    return [dict(r) for r in rows]
