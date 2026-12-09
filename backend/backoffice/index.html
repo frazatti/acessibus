@@ -3,16 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AcessiBus · Painel Admin</title>
-  <link rel="stylesheet" href="./admin.css">
+  <title>AcessiBus · Backoffice</title>
+  <link rel="stylesheet" href="./backoffice.css">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="dot" id="status-dot" aria-hidden="true"></span>
       <div>
-        <span class="eyebrow">Mission Control · Telemetria &amp; Configuração</span>
-        <h1>AcessiBus · Painel Admin</h1>
+        <span class="eyebrow">Backoffice · Operação, Telemetria &amp; Configuração</span>
+        <h1>AcessiBus · Backoffice</h1>
       </div>
     </div>
     <div class="topbar-actions">
@@ -41,8 +41,8 @@
 
   <section id="panel-empty" class="panel-empty">
     <div class="empty-card">
-      <h2>Autenticação Administrativa</h2>
-      <p>Informe o <code>ADMIN_TOKEN</code> configurado no servidor para gerenciar variáveis de ambiente, sessões de voz, usuários e manutenção.</p>
+      <h2>Acesso ao Backoffice</h2>
+      <p>Informe o <code>ADMIN_TOKEN</code> configurado no servidor para gerenciar variáveis de ambiente, sessões de voz, usuários, telemetria e manutenção.</p>
       <button id="btn-open-auth" class="btn btn-primary" type="button">Inserir ADMIN_TOKEN</button>
     </div>
   </section>
@@ -63,6 +63,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="./admin.js"></script>
+  <script src="./backoffice.js"></script>
 </body>
 </html>

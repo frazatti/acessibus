@@ -721,6 +721,27 @@ async def cancelarLembrete(lembrete_id: int, tool_context=None) -> dict:
     return {"ok": ok, "lembrete_id": int(lembrete_id)}
 
 
+async def consultarClimaAtual(tool_context=None) -> dict:
+    """Consulta temperatura, condição atual e probabilidade de chuva nas próximas horas via Open-Meteo usando o GPS atual do usuário."""
+    if not tool_context or not hasattr(tool_context, "state"):
+        return {"disponivel": False, "erro": "Localização GPS indisponível para consultar o clima."}
+
+    st = tool_context.state
+    u_lat = st.get("user_lat")
+    u_lng = st.get("user_lng")
+    if u_lat is None or u_lng is None or (u_lat == 0 and u_lng == 0):
+        return {
+            "disponivel": False,
+            "erro": "Localização GPS ainda não disponível. Não assuma uma cidade padrão; avise o usuário que o GPS está carregando.",
+        }
+
+    from modules.weather import get_weather_async
+    info = await get_weather_async(float(u_lat), float(u_lng), client=_get_http_client())
+    if not info:
+        return {"disponivel": False, "erro": "Não foi possível consultar a previsão do tempo no momento."}
+    return {"disponivel": True, **info}
+
+
 async def avancarProximaEtapa(tool_context=None) -> dict:
     """Avança manualmente o acompanhamento de viagem para o próximo ônibus em rotas com baldeação."""
     if not tool_context or not hasattr(tool_context, "state"):
@@ -1168,16 +1189,40 @@ async def buscarHorarios(
         ])
 
         client = _get_http_client()
+        # Se houver coordenadas da origem ou GPS, consulta clima em paralelo (cache 20 min, 0 ms extras)
+        weather_lat = None
+        weather_lng = None
+        if "," in id_origem:
+            try:
+                w_lat_s, w_lng_s = id_origem.split(",", 1)
+                weather_lat, weather_lng = float(w_lat_s.strip()), float(w_lng_s.strip())
+            except ValueError:
+                pass
+        elif tool_context and hasattr(tool_context, "state"):
+            u_lat = tool_context.state.get("user_lat")
+            u_lng = tool_context.state.get("user_lng")
+            if u_lat is not None and u_lng is not None and not (u_lat == 0 and u_lng == 0):
+                weather_lat, weather_lng = float(u_lat), float(u_lng)
+
+        async def _fetch_weather_opt():
+            if weather_lat is None or weather_lng is None:
+                return None
+            from modules.weather import get_weather_async
+            return await get_weather_async(weather_lat, weather_lng, client=client)
+
         t0 = time.perf_counter()
-        resp = await client.post(
-            "https://routes.googleapis.com/directions/v2:computeRoutes",
-            headers={
-                "Content-Type": "application/json",
-                "X-Goog-Api-Key": API_MAPS,
-                "X-Goog-FieldMask": field_mask,
-            },
-            json=body,
-            timeout=12.0,
+        resp, weather_info = await asyncio.gather(
+            client.post(
+                "https://routes.googleapis.com/directions/v2:computeRoutes",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Goog-Api-Key": API_MAPS,
+                    "X-Goog-FieldMask": field_mask,
+                },
+                json=body,
+                timeout=12.0,
+            ),
+            _fetch_weather_opt(),
         )
         from modules.admin import record_latency
         record_latency("maps_routes", (time.perf_counter() - t0) * 1000.0)
@@ -1275,6 +1320,8 @@ async def buscarHorarios(
                     alt = _summarize_alternative_route(routes[1])
                     if alt:
                         resultado_rota["alternativa"] = alt
+                if weather_info and weather_info.get("alerta_chuva"):
+                    resultado_rota["alerta_clima"] = weather_info["alerta_chuva"]
                 return resultado_rota
         else:
             print(f"[Routes API v2] status {resp.status_code}, usando fallback Directions Legacy: {resp.text[:200]}", flush=True)
@@ -1359,6 +1406,7 @@ COMMON_TOOLS = [
     agendarLembreteSaida,
     listarLembretes,
     cancelarLembrete,
+    consultarClimaAtual,
 ]
 
 acessiBusTextAgent = Agent(
@@ -1381,6 +1429,7 @@ acessiBusTextAgent = Agent(
     - Se o usuário pedir para salvar, listar ou remover um local favorito (ex: "salva onde estou como Casa", "quais meus favoritos?"), use `salvarLocalFavorito`, `listarLocaisFavoritos` ou `removerLocalFavorito`.
     - Se o usuário pedir para voltar de onde veio (ex: "como eu volto?", "me leva de volta"), use `planejarVolta`; se quiser ver viagens anteriores, use `listarViagensRecentes`.
     - Se o usuário pedir para agendar, consultar ou cancelar um lembrete de hora de sair (ex: "me avisa quando sair pro 52", "me avisa daqui a 15 minutos"), use `agendarLembreteSaida`, `listarLembretes` ou `cancelarLembrete`.
+    - Se o usuário perguntar sobre o tempo ou se vai chover (ex: "vai chover?", "preciso de guarda-chuva?"), use `consultarClimaAtual`. Se `buscarHorarios` trouxer `alerta_clima`, dê um aviso curto e natural ao final da rota.
     - Dê as instruções em formato de Markdown usando **negrito** para destacar os nomes dos locais e ônibus.
     - Formate em bullet points curtos para facilitar a leitura.
 
@@ -1428,7 +1477,7 @@ acessiBusAudioAgent = Agent(
     - Sempre que a rota informar `referencia_embarque` ou `referencia_desembarque` (como um terminal ou local conhecido), fale esse ponto de referência junto com a rua, pois facilita muito para o passageiro se localizar.
     - Sempre que a rota trouxer `horarios_oficiais_urbes`, verifique se bate com o horário do Maps; se divergir, avise o passageiro com o horário oficial de saída da Urbes. Se houver `feriado`, avise que hoje é feriado e os ônibus seguem horário de domingo. Se houver `plataforma_urbes` ou `ponto_urbes`, diga a plataforma e o ponto no terminal.
     - Se a rota trouxer `alternativa`, cite rapidamente que há uma segunda opção (plano B) caso ele perca ou prefira outro ônibus.
-    - Use `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto, `avancarProximaEtapa` se o passageiro avisar que já pegou o próximo ônibus numa baldeação, `buscarHistoricoConversa` se precisarem relembrar algo falado antes na conversa, `salvarLocalFavorito` / `listarLocaisFavoritos` / `removerLocalFavorito` para favoritos por voz, `planejarVolta` / `listarViagensRecentes` para voltar de onde veio, e `agendarLembreteSaida` / `listarLembretes` / `cancelarLembrete` para lembretes de saída.
+    - Use `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto, `avancarProximaEtapa` se o passageiro avisar que já pegou o próximo ônibus numa baldeação, `buscarHistoricoConversa` se precisarem relembrar algo falado antes na conversa, `salvarLocalFavorito` / `listarLocaisFavoritos` / `removerLocalFavorito` para favoritos por voz, `planejarVolta` / `listarViagensRecentes` para voltar de onde veio, `agendarLembreteSaida` / `listarLembretes` / `cancelarLembrete` para lembretes de saída, e `consultarClimaAtual` para previsão de chuva/tempo (e cite brevemente `alerta_clima` se vier na rota).
     """,
     tools=COMMON_TOOLS,
 )

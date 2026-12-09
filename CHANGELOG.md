@@ -4,6 +4,24 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.10.1] - 2026-12-09
+
+### Alterado
+
+- Integra os ajustes de acessibilidade do protótipo com a previsão de clima e a migração do Backoffice.
+- Regenera o build do frontend com a versão integrada.
+
+## [1.10.0] - 2026-12-08
+
+### Added
+- **Previsão de chuva e clima na rota via Open-Meteo (`backend/modules/weather.py`, grátis e sem API key):**
+  - Cache geográfico de 20 minutos (~1,1 km) reutilizando o pool `httpx.AsyncClient`.
+  - Nova tool de voz/texto `consultarClimaAtual` para responder sobre temperatura, vento e chuva nas próximas 3 horas.
+  - Consulta silenciosa em paralelo no `buscarHorarios` anexando `alerta_clima` apenas quando estiver chovendo agora, houver chuva forte/tempestade ou probabilidade ≥ 60% nas próximas 2 horas.
+
+### Changed
+- **Painel Admin renomeado para Backoffice (`/backoffice/`):** pasta `backend/admin/` movida para `backend/backoffice/` (`backoffice.css`, `backoffice.js`), todas as rotas `/admin/*` migradas para `/backoffice/*` no FastAPI, `nginx.conf` e `vite.config.ts` (reduzindo também scans automáticos de bots em `/admin/`).
+
 ## [1.9.1] - 2026-12-08
 
 ### Alterado

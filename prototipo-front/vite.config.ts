@@ -20,7 +20,7 @@ export default defineConfig({
         secure: false,
         rewrite: (path) => path.replace(/^\/api/, '')
       },
-      '/admin': {
+      '/backoffice': {
         target: apiTarget.replace(/\/api\/?$/, ''),
         changeOrigin: true,
         secure: false
