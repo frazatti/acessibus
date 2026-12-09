@@ -152,32 +152,32 @@ async def health():
 
 
 # ============================================================================
-# Painel Administrativo (UI estática em /admin e API protegida em /admin/*)
+# Backoffice Operacional (UI estática em /backoffice e API protegida em /backoffice/*)
 # ============================================================================
-ADMIN_UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "admin")
+BACKOFFICE_UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backoffice")
 
 
-@app.get("/admin")
-async def admin_redirect():
-    return RedirectResponse(url="/admin/")
+@app.get("/backoffice")
+async def backoffice_redirect():
+    return RedirectResponse(url="/backoffice/")
 
 
-@app.get("/admin/")
-async def admin_index():
-    return FileResponse(os.path.join(ADMIN_UI_DIR, "index.html"), media_type="text/html")
+@app.get("/backoffice/")
+async def backoffice_index():
+    return FileResponse(os.path.join(BACKOFFICE_UI_DIR, "index.html"), media_type="text/html")
 
 
-@app.get("/admin/admin.css")
-async def admin_css():
-    return FileResponse(os.path.join(ADMIN_UI_DIR, "admin.css"), media_type="text/css")
+@app.get("/backoffice/backoffice.css")
+async def backoffice_css():
+    return FileResponse(os.path.join(BACKOFFICE_UI_DIR, "backoffice.css"), media_type="text/css")
 
 
-@app.get("/admin/admin.js")
-async def admin_js():
-    return FileResponse(os.path.join(ADMIN_UI_DIR, "admin.js"), media_type="application/javascript")
+@app.get("/backoffice/backoffice.js")
+async def backoffice_js():
+    return FileResponse(os.path.join(BACKOFFICE_UI_DIR, "backoffice.js"), media_type="application/javascript")
 
 
-@app.get("/admin/overview")
+@app.get("/backoffice/overview")
 async def admin_overview(request: Request):
     require_admin(request)
     from modules.runner import active_audio_sessions, active_sessions
@@ -203,7 +203,7 @@ async def admin_overview(request: Request):
     }
 
 
-@app.get("/admin/env")
+@app.get("/backoffice/env")
 async def admin_get_env(request: Request):
     require_admin(request)
     return {"items": get_managed_env_view()}
@@ -213,7 +213,7 @@ class EnvUpdateRequest(BaseModel):
     updates: dict[str, str]
 
 
-@app.post("/admin/env")
+@app.post("/backoffice/env")
 async def admin_update_env(request: Request, payload: EnvUpdateRequest):
     ip = require_admin(request)
     changed = save_runtime_env(payload.updates)
@@ -223,7 +223,7 @@ async def admin_update_env(request: Request, payload: EnvUpdateRequest):
     return {"ok": True, "changed": changed, "reloaded": reloaded, "items": get_managed_env_view()}
 
 
-@app.get("/admin/sessions")
+@app.get("/backoffice/sessions")
 async def admin_sessions(request: Request):
     require_admin(request)
     from modules.runner import active_audio_sessions, active_sessions
@@ -245,7 +245,7 @@ class AdminInjectRequest(BaseModel):
     message: str
 
 
-@app.post("/admin/sessions/{session_id}/inject")
+@app.post("/backoffice/sessions/{session_id}/inject")
 async def admin_inject_session(request: Request, session_id: str, payload: AdminInjectRequest):
     ip = require_admin(request)
     ok = await inject_mock_gps(session_id, payload.message)
@@ -255,7 +255,7 @@ async def admin_inject_session(request: Request, session_id: str, payload: Admin
     return {"ok": True}
 
 
-@app.get("/admin/users")
+@app.get("/backoffice/users")
 async def admin_get_users(request: Request):
     require_admin(request)
     return {"users": list_users(), "allow_registration": is_registration_enabled()}
@@ -267,7 +267,7 @@ class CreateUserRequest(BaseModel):
     password: str
 
 
-@app.post("/admin/users")
+@app.post("/backoffice/users")
 async def admin_create_user(request: Request, payload: CreateUserRequest):
     ip = require_admin(request)
     add_user(payload.username, payload.name, payload.password)
@@ -275,7 +275,7 @@ async def admin_create_user(request: Request, payload: CreateUserRequest):
     return {"ok": True, "users": list_users()}
 
 
-@app.delete("/admin/users/{username}")
+@app.delete("/backoffice/users/{username}")
 async def admin_delete_user(request: Request, username: str):
     ip = require_admin(request)
     removed = delete_user(username)
@@ -289,7 +289,7 @@ class MaintenanceRequest(BaseModel):
     enabled: bool
 
 
-@app.post("/admin/maintenance")
+@app.post("/backoffice/maintenance")
 async def admin_maintenance(request: Request, payload: MaintenanceRequest):
     ip = require_admin(request)
     save_runtime_env({"MAINTENANCE_MODE": "true" if payload.enabled else "false"})
@@ -297,7 +297,7 @@ async def admin_maintenance(request: Request, payload: MaintenanceRequest):
     return {"ok": True, "maintenance": is_maintenance_mode()}
 
 
-@app.post("/admin/registration")
+@app.post("/backoffice/registration")
 async def admin_registration(request: Request, payload: MaintenanceRequest):
     ip = require_admin(request)
     save_runtime_env({"ALLOW_REGISTRATION": "true" if payload.enabled else "false"})
@@ -305,7 +305,7 @@ async def admin_registration(request: Request, payload: MaintenanceRequest):
     return {"ok": True, "allow_registration": is_registration_enabled()}
 
 
-@app.post("/admin/require-auth")
+@app.post("/backoffice/require-auth")
 async def admin_require_auth(request: Request, payload: MaintenanceRequest):
     ip = require_admin(request)
     save_runtime_env({"REQUIRE_AUTH": "true" if payload.enabled else "false"})
@@ -313,7 +313,7 @@ async def admin_require_auth(request: Request, payload: MaintenanceRequest):
     return {"ok": True, "require_auth": is_auth_required()}
 
 
-@app.get("/admin/backup")
+@app.get("/backoffice/backup")
 async def admin_backup(request: Request):
     ip = require_admin(request)
     fd, tmp_path = tempfile.mkstemp(prefix="acessibus-backup-", suffix=".db")
@@ -329,7 +329,7 @@ async def admin_backup(request: Request):
     )
 
 
-@app.post("/admin/cache/clear")
+@app.post("/backoffice/cache/clear")
 async def admin_clear_cache(request: Request):
     ip = require_admin(request)
     from modules.urbes import clear_urbes_cache
@@ -340,13 +340,13 @@ async def admin_clear_cache(request: Request):
     return {"ok": True}
 
 
-@app.get("/admin/telemetry")
+@app.get("/backoffice/telemetry")
 async def admin_telemetry(request: Request):
     require_admin(request)
     return get_telemetry_summary()
 
 
-@app.get("/admin/telemetry/csv")
+@app.get("/backoffice/telemetry/csv")
 async def admin_telemetry_csv(request: Request):
     ip = require_admin(request)
     from modules.db import connect as db_connect
@@ -382,7 +382,7 @@ async def admin_telemetry_csv(request: Request):
     )
 
 
-@app.post("/admin/restart")
+@app.post("/backoffice/restart")
 async def admin_restart(request: Request):
     ip = require_admin(request)
     record_audit("restart", "Reinício solicitado via painel admin", ip)
@@ -391,13 +391,13 @@ async def admin_restart(request: Request):
     return {"ok": True, "restarting": True}
 
 
-@app.get("/admin/audit")
+@app.get("/backoffice/audit")
 async def admin_audit(request: Request):
     require_admin(request)
     return {"events": list_audit()}
 
 
-@app.get("/admin/logs")
+@app.get("/backoffice/logs")
 async def admin_logs(request: Request, level: str = "ALL", limit: int = 100):
     require_admin(request)
     return {"logs": list_app_logs(level=level, limit=limit)}
