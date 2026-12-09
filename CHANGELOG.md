@@ -21,6 +21,21 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
   - **Cache da Urbes em memória + pré-aquecimento (`backend/modules/urbes.py`):** mantém `urbes_cache.json` em memória com escrita atômica (*write-through* via `.tmp` + `os.replace`) e pré-carrega o índice de linhas em background no startup (`lifespan`).
   - **Uvicorn acelerado (`backend/requirements.txt`):** migrado para `uvicorn[standard]` (`uvloop` + `httptools` no Linux/Docker).
 
+## [1.10.2] - 2026-12-09
+
+### Corrigido
+
+- Mantém o campo pronto para digitar após o envio e restringe a rolagem automática ao histórico do chat, incluindo quando o teclado do celular está aberto.
+- Anuncia a mensagem enviada e a resposta em sequência. Mantém as instruções com negrito navegáveis por parágrafo e item de lista, com um alvo de leitura por caixa.
+- Coloca “Escreva sua mensagem” dentro do campo e limita a área acessível do histórico às mensagens.
+
+## [1.10.1] - 2026-12-09
+
+### Alterado
+
+- Integra os ajustes de acessibilidade do protótipo com a previsão de clima e a migração do Backoffice.
+- Regenera o build do frontend com a versão integrada.
+
 ## [1.10.0] - 2026-12-08
 
 ### Added
@@ -31,6 +46,19 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 
 ### Changed
 - **Painel Admin renomeado para Backoffice (`/backoffice/`):** pasta `backend/admin/` movida para `backend/backoffice/` (`backoffice.css`, `backoffice.js`), todas as rotas `/admin/*` migradas para `/backoffice/*` no FastAPI, `nginx.conf` e `vite.config.ts` (reduzindo também scans automáticos de bots em `/admin/`).
+
+## [1.9.1] - 2026-12-08
+
+### Alterado
+
+- Direciona o foco para os títulos da tela inicial e de Configurações e para o campo de mensagem ao abrir o Chat.
+- Nomeia o logotipo, orienta a rolagem em Configurações e anuncia automaticamente as respostas do AcessiBus no Chat.
+- Move o início de uma nova conversa para o Chat e pede confirmação antes de apagar mensagens ou rascunhos ou encerrar uma chamada.
+- Ajusta a identidade visual e os controles do protótipo, com layout de voz mais compacto em janelas baixas.
+
+### Corrigido
+
+- Evita repetir a instrução do campo de mensagem e informa quando o microfone está indisponível.
 
 ## [1.9.0] - 2026-12-08
 
