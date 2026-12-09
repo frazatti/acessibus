@@ -3,7 +3,7 @@ import asyncio
 import googlemaps
 import httpx
 from typing import Optional, Union
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv, find_dotenv
 import math
 import os
@@ -745,7 +745,7 @@ async def consultarClimaAtual(tool_context=None) -> dict:
 
 async def obterDataHoraAtual() -> dict:
     """Retorna a data, hora exata, dia da semana e status de feriado no fuso horário de Brasília/Sorocaba (America/Sao_Paulo)."""
-    from modules.time_utils import now_br, DEFAULT_TZ_NAME
+    from modules.time_utils import DEFAULT_TZ_NAME, now_br
     from modules.urbes import _get_current_day_key
 
     dt = now_br()
@@ -762,9 +762,10 @@ async def obterDataHoraAtual() -> dict:
     res = {
         "hora_atual": dt.strftime("%H:%M"),
         "data_atual": dt.strftime("%d/%m/%Y"),
+        "data_iso": dt.date().isoformat(),
         "dia_semana": dias_semana[dt.weekday()],
         "tipo_dia_urbes": day_key,
-        "fuso_horario": f"{DEFAULT_TZ_NAME} (UTC-3)",
+        "fuso_horario": DEFAULT_TZ_NAME,
     }
     if holiday_name:
         res["feriado"] = holiday_name
@@ -996,9 +997,96 @@ async def consultarHorariosUrbes(linha: str) -> dict:
     return {"encontrada": True, **res}
 
 
+def _parse_route_time(value: str) -> datetime:
+    from modules.time_utils import APP_TZ
+
+    if "T" not in value and " " not in value:
+        raise ValueError("Informe data e hora completas.")
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=APP_TZ)
+    return parsed.astimezone(APP_TZ)
+
+
+def _transit_stop_time(step: dict, field: str) -> Optional[datetime]:
+    details = step.get("transitDetails") or {}
+    value = (details.get("stopDetails") or {}).get(field)
+    try:
+        return _parse_route_time(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
+def _local_stop_label(step: dict, field: str) -> str:
+    dt = _transit_stop_time(step, field)
+    if dt:
+        return dt.strftime("%H:%M")
+    localized = (step.get("transitDetails") or {}).get("localizedValues") or {}
+    clock = (localized.get(field) or {}).get("time") or {}
+    return clock.get("text") or ""
+
+
+def _route_v2_times(route: dict) -> Optional[tuple[datetime, datetime]]:
+    leg = (route.get("legs") or [{}])[0]
+    steps = leg.get("steps") or []
+    transit = [i for i, step in enumerate(steps) if step.get("travelMode") == "TRANSIT"]
+    if not transit:
+        return None
+    first, last = transit[0], transit[-1]
+    boarding = _transit_stop_time(steps[first], "departureTime")
+    alighting = _transit_stop_time(steps[last], "arrivalTime")
+    if not boarding or not alighting or boarding > alighting:
+        return None
+
+    def walking_time(walking_steps: list[dict]) -> timedelta:
+        seconds = sum(float(step["staticDuration"].removesuffix("s")) for step in walking_steps)
+        return timedelta(seconds=seconds)
+
+    try:
+        leave_origin = boarding - walking_time(steps[:first])
+        arrive_at_destination = alighting + walking_time(steps[last + 1:])
+        return leave_origin, arrive_at_destination
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _legacy_leg_times(leg: dict) -> Optional[tuple[datetime, datetime]]:
+    from modules.time_utils import fromtimestamp_br
+
+    try:
+        return (
+            fromtimestamp_br(leg["departure_time"]["value"]),
+            fromtimestamp_br(leg["arrival_time"]["value"]),
+        )
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _localize_legacy_times(item: dict) -> None:
+    from modules.time_utils import DEFAULT_TZ_NAME, fromtimestamp_br
+
+    for field in ("departure_time", "arrival_time"):
+        clock = item.get(field) or {}
+        try:
+            local_time = fromtimestamp_br(clock["value"])
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+        clock["text"] = local_time.strftime("%H:%M")
+        clock["time_zone"] = DEFAULT_TZ_NAME
+
+
+def _route_time_labels(times: tuple[datetime, datetime]) -> dict:
+    departure, arrival = times
+    return {
+        "saida_origem_local": departure.isoformat(timespec="minutes"),
+        "chegada_destino_local": arrival.isoformat(timespec="minutes"),
+    }
+
+
 async def _enrich_transit_step_async(step: dict, client: httpx.AsyncClient) -> tuple[dict, Optional[dict]]:
     """Enriquece um passo TRANSIT em paralelo (Places Nearby embarque/desembarque + Urbes horários/itinerário)."""
     from modules.maps_cache import is_raw_street_address, record_nearby_skipped
+    from modules.time_utils import now_br
     from modules.urbes import get_urbes_line_schedule, get_urbes_itinerary
 
     step_dur = (step.get("localizedValues") or {}).get("staticDuration", {}).get("text", "")
@@ -1015,9 +1103,9 @@ async def _enrich_transit_step_async(step: dict, client: httpx.AsyncClient) -> t
 
     line = td.get("transitLine") or {}
     line_name = line.get("nameShort") or line.get("name") or ""
-    td_loc = td.get("localizedValues") or {}
-    dep_time = ((td_loc.get("departureTime") or {}).get("time") or {}).get("text", "")
-    arr_time = ((td_loc.get("arrivalTime") or {}).get("time") or {}).get("text", "")
+    boarding_time = _transit_stop_time(step, "departureTime")
+    dep_time = _local_stop_label(step, "departureTime")
+    arr_time = _local_stop_label(step, "arrivalTime")
 
     async def _noop():
         return None
@@ -1041,7 +1129,7 @@ async def _enrich_transit_step_async(step: dict, client: httpx.AsyncClient) -> t
             record_nearby_skipped()
         arr_ref_task = _noop()
 
-    urbes_sched_task = asyncio.to_thread(get_urbes_line_schedule, line_name) if line_name else _noop()
+    urbes_sched_task = asyncio.to_thread(get_urbes_line_schedule, line_name, boarding_time) if line_name else _noop()
     urbes_itin_task = asyncio.to_thread(get_urbes_itinerary, line_name) if line_name else _noop()
 
     dep_ref, arr_ref, urbes_info, itin_info = await asyncio.gather(
@@ -1070,6 +1158,7 @@ async def _enrich_transit_step_async(step: dict, client: httpx.AsyncClient) -> t
         passo_onibus["referencia_desembarque"] = arr_ref
     if urbes_info:
         horarios_urbes: dict = {
+            "hora_referencia": urbes_info["hora_referencia"],
             "tipo_dia": urbes_info["tipo_dia"],
             "proximas_saidas": urbes_info["proximas_saidas"],
         }
@@ -1088,8 +1177,7 @@ async def _enrich_transit_step_async(step: dict, client: httpx.AsyncClient) -> t
     try:
         from modules.db import get_empirical_segment_eta
         from modules.urbes import _get_current_day_key
-        from modules.time_utils import now_br
-        now_local = now_br()
+        now_local = boarding_time or now_br()
         day_type, _ = _get_current_day_key(now_local)
         emp = await asyncio.to_thread(
             get_empirical_segment_eta,
@@ -1151,12 +1239,11 @@ def _summarize_alternative_route(route: dict) -> Optional[dict]:
         td = step.get("transitDetails") or {}
         sd = td.get("stopDetails") or {}
         line = td.get("transitLine") or {}
-        td_loc = td.get("localizedValues") or {}
         linhas.append({
             "linha": line.get("nameShort") or line.get("name") or "",
             "sentido": td.get("headsign", ""),
             "ponto_embarque": (sd.get("departureStop") or {}).get("name", ""),
-            "horario_embarque": ((td_loc.get("departureTime") or {}).get("time") or {}).get("text", ""),
+            "horario_embarque": _local_stop_label(step, "departureTime"),
             "ponto_desembarque": (sd.get("arrivalStop") or {}).get("name", ""),
         })
     if not linhas:
@@ -1175,9 +1262,41 @@ async def buscarHorarios(
     horario_partida: Optional[str] = None,
     preferencia: str = "LESS_WALKING",
     tool_context=None,
+    horario_chegada: Optional[str] = None,
+    antecedencia_minutos: int = 0,
 ) -> Optional[Union[dict, list, str]]:
+    """Busca rota de transporte público por horário de partida ou prazo de chegada.
+
+    Args:
+        id_origem: Place ID ou coordenadas da origem.
+        id_destino: Place ID ou coordenadas do destino.
+        horario_partida: Data e hora local de saída no formato AAAA-MM-DDTHH:MM.
+        preferencia: LESS_WALKING para andar menos ou FEWER_TRANSFERS para menos baldeações.
+        horario_chegada: Data e hora local do compromisso (AAAA-MM-DDTHH:MM), antes de descontar a antecedência.
+        antecedencia_minutos: Quantos minutos antes do compromisso a pessoa quer chegar ao destino final.
+    """
+    from modules.time_utils import now_br
+
     id_origem = (id_origem or "").strip()
     id_destino = (id_destino or "").strip()
+
+    now = now_br()
+    if horario_partida and horario_chegada:
+        return {"erro": "Informe o horário de partida ou o de chegada, um por vez."}
+    if antecedencia_minutos < 0 or (antecedencia_minutos and not horario_chegada):
+        return {"erro": "A antecedência deve ser em minutos positivos e requer um horário de chegada."}
+    try:
+        deadline = (
+            _parse_route_time(horario_chegada) - timedelta(minutes=antecedencia_minutos)
+            if horario_chegada else None
+        )
+        departure = _parse_route_time(horario_partida) if horario_partida else None
+    except (ValueError, OverflowError):
+        return {"erro": "Informe a data e a hora local completas, no formato AAAA-MM-DDTHH:MM."}
+
+    arrival_info = {"chegar_ate_local": deadline.isoformat(timespec="minutes")} if deadline else {}
+    if deadline and deadline <= now:
+        return {**arrival_info, "erro": "O horário limite de chegada já passou."}
 
     if id_origem.lower() in ("atual", "gps", "localizacao_atual", "minha_localizacao") and tool_context and hasattr(tool_context, "state"):
         u_lat = tool_context.state.get("user_lat")
@@ -1199,10 +1318,10 @@ async def buscarHorarios(
                 "routingPreference": routing_pref,
             },
         }
-        if horario_partida:
-            body["departureTime"] = horario_partida
-        else:
-            body["departureTime"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if deadline:
+            body["arrivalTime"] = deadline.astimezone(timezone.utc).isoformat(timespec="seconds")
+        elif departure:
+            body["departureTime"] = departure.astimezone(timezone.utc).isoformat(timespec="seconds")
 
         field_mask = ",".join([
             "routes.duration",
@@ -1258,9 +1377,14 @@ async def buscarHorarios(
         record_latency("maps_routes", (time.perf_counter() - t0) * 1000.0)
 
         if resp.status_code == 200:
-            routes = resp.json().get("routes") or []
+            routes = [(route, _route_v2_times(route)) for route in (resp.json().get("routes") or [])]
+            if deadline:
+                routes = [
+                    (route, times) for route, times in routes
+                    if times and now <= times[0] <= times[1] <= deadline
+                ]
             if routes:
-                route = routes[0]
+                route, route_times = routes[0]
                 leg = (route.get("legs") or [{}])[0]
                 loc_vals = route.get("localizedValues") or {}
                 steps = leg.get("steps") or []
@@ -1338,6 +1462,7 @@ async def buscarHorarios(
                         )
 
                 resultado_rota: dict = {
+                    **arrival_info,
                     "api": "routes_v2",
                     "preferencia": routing_pref,
                     "duracao_total": (loc_vals.get("duration") or {}).get("text", route.get("duration")),
@@ -1346,9 +1471,14 @@ async def buscarHorarios(
                     "ponto_desembarque": stop_name,
                     "passos": passos,
                 }
+                if route_times:
+                    resultado_rota.update(_route_time_labels(route_times))
                 if len(routes) > 1:
-                    alt = _summarize_alternative_route(routes[1])
+                    alt_route, alt_times = routes[1]
+                    alt = _summarize_alternative_route(alt_route)
                     if alt:
+                        if alt_times:
+                            alt.update(_route_time_labels(alt_times))
                         resultado_rota["alternativa"] = alt
                 if weather_info and weather_info.get("alerta_chuva"):
                     resultado_rota["alerta_clima"] = weather_info["alerta_chuva"]
@@ -1360,8 +1490,10 @@ async def buscarHorarios(
 
     # 2. Fallback automático para Directions API (legado em threadpool)
     try:
-        from modules.time_utils import now_br
-        dep_dt = horario_partida or now_br()
+        time_param = (
+            {"arrival_time": int(deadline.timestamp())} if deadline
+            else {"departure_time": int((departure or now).timestamp())}
+        )
         origem_param = id_origem if "," in id_origem else f"place_id:{id_origem}"
         destino_param = id_destino if "," in id_destino else f"place_id:{id_destino}"
         print(f"[Directions Legacy] origem={origem_param} -> destino={destino_param}", flush=True)
@@ -1371,13 +1503,26 @@ async def buscarHorarios(
             origin=origem_param,
             destination=destino_param,
             mode="transit",
-            departure_time=dep_dt,
             language="pt-BR",
+            **time_param,
         )
 
-        if not resultadoHorarios:
-            print("Nenhuma rota de transporte público foi encontrada.")
+        if deadline:
+            resultadoHorarios = [
+                route for route in resultadoHorarios
+                if (times := _legacy_leg_times((route.get("legs") or [{}])[0]))
+                and now <= times[0] <= times[1] <= deadline
+            ]
+            if not resultadoHorarios:
+                return {**arrival_info, "erro": "Nenhuma rota de ônibus com chegada a tempo pôde ser confirmada."}
+        elif not resultadoHorarios:
             return None
+
+        for route in resultadoHorarios:
+            for leg in route.get("legs", []):
+                _localize_legacy_times(leg)
+                for step in leg.get("steps", []):
+                    _localize_legacy_times(step.get("transit_details") or {})
 
         if resultadoHorarios and tool_context and hasattr(tool_context, "state"):
             try:
@@ -1412,10 +1557,15 @@ async def buscarHorarios(
             except Exception as se:
                 print(f"Erro ao salvar coordenadas no estado via directions: {se}", flush=True)
 
+        if deadline:
+            times = _legacy_leg_times(resultadoHorarios[0]["legs"][0])
+            return {**arrival_info, **_route_time_labels(times), "rotas": resultadoHorarios}
         return resultadoHorarios
 
     except Exception as e:
         print(f"Erro ao buscar direções: {e}")
+        if deadline:
+            return {**arrival_info, "erro": "Não foi possível confirmar uma rota de ônibus com chegada a tempo."}
         return None
 
 
@@ -1441,6 +1591,24 @@ COMMON_TOOLS = [
     consultarClimaAtual,
 ]
 
+REGRAS_DE_HORARIOS = """
+    **Horários locais e compromisso (obrigatório):**
+    - Ao responder a hora atual, chame `obterDataHoraAtual` e diga `hora_atual` exatamente como retornada.
+      Os horários locais das ferramentas já estão no fuso de Sorocaba. Nunca some ou subtraia o deslocamento do fuso.
+    - Diferencie hora de sair e hora de chegar. Para um compromisso ou pedido de chegar até certa hora,
+      use `obterDataHoraAtual` para resolver a data local e chame `buscarHorarios` com `horario_chegada`.
+      Envie o horário local no formato AAAA-MM-DDTHH:MM, sem converter para UTC. Se não disser a data, considere hoje.
+      Exemplo: "preciso estar lá às 18h e quero chegar 10 min antes" significa `horario_chegada` às 18:00 e
+      `antecedencia_minutos` igual a 10. A ferramenta calcula o limite de 17:50. Não preencha `horario_partida` nesse caso.
+    - Use `saida_origem_local`, os horários de embarque e `chegada_destino_local` para explicar a rota.
+      A chegada estimada já inclui a caminhada final. Se não houver opção confirmada a tempo, diga isso.
+      Nunca recomende uma saída ou alternativa posterior ao prazo, nem mude a data ou retire a antecedência sem confirmação.
+    - Os horários da Urbes são saídas das origens da tabela, não horários de passagem em qualquer ponto.
+      Compare somente horários da mesma origem e sentido. Se uma saída divergir, informe a diferença sem substituir
+      o embarque da rota por outra viagem que não tenha chegada confirmada. Informe feriado na data da rota,
+      plataforma e ponto do terminal quando disponíveis.
+"""
+
 acessiBusTextAgent = Agent(
     name='acessibus_text',
     model=TEXT_MODEL,
@@ -1450,7 +1618,6 @@ acessiBusTextAgent = Agent(
     **Regras de Comunicação (MUITO IMPORTANTE):**
     - Seja EXTREMAMENTE breve, direto e use linguagem do dia a dia.
     - Sempre que a rota trouxer `referencia_embarque` ou `referencia_desembarque` (ex: um terminal, praça ou local conhecido), cite esse ponto de referência junto com o endereço para facilitar a orientação.
-    - Sempre que a rota trouxer `horarios_oficiais_urbes`, cruze com o horário do Maps; se houver diferença, informe o horário oficial de saída da Urbes para o usuário não perder o ônibus. Se houver `feriado`, avise que hoje é feriado e vale a tabela de domingo. Se houver `plataforma_urbes` ou `ponto_urbes`, informe também (ex: Plataforma P.1, Ponto C).
     - Se a rota trouxer `alternativa`, mencione brevemente que há um plano B (ex: outra linha/horário) caso o usuário prefira ou esteja apertado para pegar o primeiro ônibus.
     - Se o usuário perguntar apenas o horário de uma linha de Sorocaba (ex: "que horas sai o 52?"), use diretamente `consultarHorariosUrbes`.
     - Se o usuário perguntar por quais ruas/bairros uma linha passa ou qual plataforma/ponto no terminal, use `consultarItinerarioUrbes`.
@@ -1476,7 +1643,7 @@ acessiBusTextAgent = Agent(
     2. Use `buscarPlaceId` para o destino.
     3. Use `buscarHorarios` com `coordenadas_origem` (ou `place_id` de origem) e o `place_id` de destino.
     4. Retorne apenas o passo-a-passo. NUNCA cite os dados brutos da API, place IDs, coordenadas nem explique as ferramentas usadas.
-    """,
+    """ + REGRAS_DE_HORARIOS,
     tools=COMMON_TOOLS,
 )
 
@@ -1508,10 +1675,9 @@ acessiBusAudioAgent = Agent(
     - NUNCA descreva seu processo mental ou cite nomes de ferramentas que está chamando em plano de fundo.
     - Seja literal, simples e direto: "O ônibus vai passar às 14 horas e 10 minutos. Ande até o ponto da Praça e pegue a linha Bairro."
     - Sempre que a rota informar `referencia_embarque` ou `referencia_desembarque` (como um terminal ou local conhecido), fale esse ponto de referência junto com a rua, pois facilita muito para o passageiro se localizar.
-    - Sempre que a rota trouxer `horarios_oficiais_urbes`, verifique se bate com o horário do Maps; se divergir, avise o passageiro com o horário oficial de saída da Urbes. Se houver `feriado`, avise que hoje é feriado e os ônibus seguem horário de domingo. Se houver `plataforma_urbes` ou `ponto_urbes`, diga a plataforma e o ponto no terminal.
     - Se a rota trouxer `alternativa`, cite rapidamente que há uma segunda opção (plano B) caso ele perca ou prefira outro ônibus.
     - Use `obterDataHoraAtual` sempre que precisar da hora exata, dia da semana ou feriado (nunca chute o horário), `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto, `avancarProximaEtapa` se o passageiro avisar que já pegou o próximo ônibus numa baldeação, `buscarHistoricoConversa` se precisarem relembrar algo falado antes na conversa, `salvarLocalFavorito` / `listarLocaisFavoritos` / `removerLocalFavorito` para favoritos por voz, `planejarVolta` / `listarViagensRecentes` para voltar de onde veio, `agendarLembreteSaida` / `listarLembretes` / `cancelarLembrete` para lembretes de saída, e `consultarClimaAtual` para previsão de chuva/tempo (e cite brevemente `alerta_clima` se vier na rota).
-    """,
+    """ + REGRAS_DE_HORARIOS,
     tools=COMMON_TOOLS,
 )
 

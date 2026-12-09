@@ -4,6 +4,13 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.11.2] - 2026-12-09
+
+### Corrigido
+
+- Planeja rotas por horário de chegada com antecedência opcional. Considera a caminhada final e exclui rotas e alternativas cuja chegada a tempo não pode ser confirmada.
+- Converte os horários do Maps para o fuso de Sorocaba antes de repassá-los ao agente e consulta a tabela da Urbes com a data e a hora do embarque planejado.
+
 ## [1.11.1] - 2026-12-09
 
 ### Fixed
