@@ -1092,7 +1092,7 @@ export default function App() {
                 <span className="sr-only">Página inicial. </span>
                 Assistente por voz
               </h1>
-              <p>Toque no microfone e pergunte, por exemplo: “Quando passa o próximo ônibus?”</p>
+              <p>Toque no microfone e diga para onde quer ir.</p>
                 <div role="status" aria-live="polite">
                   {isRealGpsEnabled && hasGpsFix && currentPos.accuracy !== null && currentPos.accuracy > 50 ? gpsStatus : null}
                 </div>

@@ -4,6 +4,13 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.11.3] - 2026-12-09
+
+### Alterado
+
+- Aplica o azul-marinho da paleta ao botão do microfone nos temas claro e escuro e ajusta o halo para deixar o fundo visível.
+- Simplifica a instrução do assistente por voz para “Toque no microfone e diga para onde quer ir.”
+
 ## [1.11.2] - 2026-12-09
 
 ### Corrigido
