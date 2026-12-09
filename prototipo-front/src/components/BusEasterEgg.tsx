@@ -698,7 +698,7 @@ export default function BusEasterEgg() {
         ctx2d.shadowBlur = 10;
         ctx2d.textAlign = 'center';
         ctx2d.textBaseline = 'middle';
-        ctx2d.fillText('1313 ACESSIBUS', ledCenter.x, ledCenter.y);
+        ctx2d.fillText('6767 ACESSIBUS', ledCenter.x, ledCenter.y);
         ctx2d.restore();
       }
 

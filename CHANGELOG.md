@@ -4,6 +4,14 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.7.5] - 2026-12-08
+
+### Fixed
+- Corrigido artefato visual de linhas cruzadas (*9-slice* de `box-shadow` no Firefox WebRender / Chromium) no botão circular do microfone, substituindo o anel em `box-shadow` por pseudo-elemento `::before` com animação GPU (`transform`/`opacity`).
+
+### Changed
+- Ajuste visual interno na camada gráfica e atualização do build de produção do frontend.
+
 ## [1.7.4] - 2026-12-08
 
 ### Fixed

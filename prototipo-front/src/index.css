@@ -761,6 +761,8 @@ a:focus-visible {
 }
 
 .mic-button {
+  position: relative;
+  isolation: isolate;
   flex: none;
   inline-size: min(148px, 100%);
   aspect-ratio: 1;
@@ -773,8 +775,19 @@ a:focus-visible {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  box-shadow: 0 0 0 8px var(--accent-soft), var(--shadow-md);
-  transition: transform 0.25s var(--ease-editorial), background-color 0.2s ease, box-shadow 0.25s ease;
+  filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.28));
+  transition: transform 0.25s var(--ease-editorial), background-color 0.2s ease;
+}
+
+.mic-button::before {
+  content: "";
+  position: absolute;
+  inset: -12px;
+  border-radius: 50%;
+  background-color: var(--accent-soft);
+  z-index: -1;
+  pointer-events: none;
+  transition: background-color 0.2s ease, transform 0.25s ease, opacity 0.25s ease;
 }
 
 .mic-button:hover {
@@ -794,23 +807,31 @@ a:focus-visible {
 
 .mic-button.recording {
   background-color: var(--mic-active-bg);
-  box-shadow: 0 0 0 12px rgba(185, 28, 28, 0.22), var(--shadow-md);
-  animation: micPulse 1.6s infinite;
+}
+
+.mic-button.recording::before {
+  background-color: rgba(185, 28, 28, 0.26);
+  animation: micPulse 1.6s ease-in-out infinite;
 }
 
 .mic-button.muted {
   background-color: var(--mic-muted-bg);
   color: var(--mic-muted-text);
-  box-shadow: 0 0 0 10px rgba(245, 158, 11, 0.25), var(--shadow-md);
+}
+
+.mic-button.muted::before {
+  background-color: rgba(245, 158, 11, 0.25);
   animation: none;
 }
 
 @keyframes micPulse {
   0%, 100% {
-    box-shadow: 0 0 0 10px rgba(185, 28, 28, 0.24), var(--shadow-md);
+    transform: scale(0.98);
+    opacity: 0.9;
   }
   50% {
-    box-shadow: 0 0 0 22px rgba(185, 28, 28, 0.08), var(--shadow-md);
+    transform: scale(1.14);
+    opacity: 0.35;
   }
 }
 
