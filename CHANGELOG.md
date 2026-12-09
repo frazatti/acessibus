@@ -4,6 +4,14 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.10.2] - 2026-12-09
+
+### Corrigido
+
+- Mantém o campo pronto para digitar após o envio e restringe a rolagem automática ao histórico do chat, incluindo quando o teclado do celular está aberto.
+- Anuncia a mensagem enviada e a resposta em sequência. Mantém as instruções com negrito navegáveis por parágrafo e item de lista, com um alvo de leitura por caixa.
+- Coloca “Escreva sua mensagem” dentro do campo e limita a área acessível do histórico às mensagens.
+
 ## [1.10.1] - 2026-12-09
 
 ### Alterado

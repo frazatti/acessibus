@@ -899,7 +899,17 @@ a:focus-visible {
   padding: 1.5rem 1.25rem;
   display: flex;
   flex-direction: column;
+}
+
+.chat-log {
+  flex: none;
+  display: flex;
+  flex-direction: column;
   gap: 0.9rem;
+}
+
+.chat-reply-announcement {
+  pointer-events: none;
 }
 
 .chat-empty-text {
@@ -939,17 +949,33 @@ a:focus-visible {
   box-shadow: var(--shadow-sm);
 }
 
-.markdown-body p {
-  margin: 0 0 0.5rem 0;
+.chat-bubble.markdown-body {
+  padding: 0.2rem;
 }
 
-.markdown-body p:last-child {
-  margin-bottom: 0;
+.markdown-speech {
+  position: relative;
+}
+
+.markdown-speech-block {
+  min-height: 48px;
+  padding: 0.45rem 0.75rem;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+}
+
+.markdown-speech-block:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.markdown-body p {
+  margin: 0;
 }
 
 .markdown-body ul,
 .markdown-body ol {
-  margin: 0.4rem 0;
+  margin: 0;
   padding-left: 1.25rem;
 }
 
@@ -985,8 +1011,9 @@ a:focus-visible {
   border-top: 1px solid var(--border-hairline);
 }
 
-.chat-input-label {
-  grid-column: 1 / -1;
+.chat-input::placeholder {
+  color: var(--text-secondary);
+  opacity: 1;
 }
 
 .chat-new-btn {

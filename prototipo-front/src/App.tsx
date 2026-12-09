@@ -1,5 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
+import { flushSync } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
+import { markdownSpeech, normalizeSpeechText } from './markdownSpeech';
 import './index.css';
 import { AppNavigation, type AppScreen } from './components/AppNavigation';
 import { SettingsScreen } from './components/SettingsScreen';
@@ -39,10 +41,11 @@ export default function App() {
 
   // Chat States
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const latestMessage = messages[messages.length - 1];
+  const latestReply = messages[messages.length - 1];
+  const latestQuestion = messages[messages.length - 2];
   const [chatInput, setChatInput] = useState("");
   const [isTyping, setIsTyping] = useState(false);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const chatHistoryRef = useRef<HTMLDivElement>(null);
 
   const [preferences, setPreferences] = useState(loadPreferences);
   const [announcement, setAnnouncement] = useState('');
@@ -155,9 +158,10 @@ export default function App() {
     changePreferences({ darkMode: !isDarkMode }, isDarkMode ? 'Tema claro ativado.' : 'Tema escuro ativado.');
   }
 
-  // Rola o chat para o fim quando tem nova mensagem
+  // Acompanha as mensagens sem rolar a página que contém o chat.
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    const history = chatHistoryRef.current;
+    if (history) history.scrollTop = history.scrollHeight;
   }, [messages, isTyping, screen]);
 
   useEffect(() => {
@@ -865,14 +869,20 @@ export default function App() {
 
 
   // ===================== TEXT CHAT LOGIC =====================
-  const sendMessage = async (e?: React.FormEvent) => {
+  const sendMessage = async (e?: React.SyntheticEvent, returnToInput = false) => {
     if (e) e.preventDefault();
     if (!chatInput.trim() || isTyping) return;
     const { signal } = conversationRef.current;
 
     const userMessage = chatInput.trim();
+    const input = chatInputRef.current;
+    if (returnToInput && input && document.activeElement !== input) {
+      flushSync(() => setChatInput(""));
+      input.focus({ preventScroll: true });
+    } else {
+      setChatInput("");
+    }
     setMessages(prev => [...prev, { sender: 'user', text: userMessage }]);
-    setChatInput("");
     setIsTyping(true);
 
     try {
@@ -1136,49 +1146,66 @@ export default function App() {
         {screen === 'text' && (
           <>
             <h1 id="screen-title" className="sr-only">Chat com o AcessiBus</h1>
-            <div
-              className="chat-messages"
-              role="log"
-              aria-live="off"
-              aria-label="Histórico de mensagens"
-            >
-              {messages.length === 0 && (
+            <div className="chat-messages" ref={chatHistoryRef}>
+              {messages.length === 0 ? (
                 <p className="chat-empty-text">
                   Envie uma mensagem para iniciar o chat textual com o AcessiBus.
                 </p>
-              )}
-              {messages.map((msg, idx) => (
-                <div
-                  key={idx}
-                  className={`chat-bubble ${msg.sender} ${msg.sender === 'agent' ? 'markdown-body' : ''}`}
-                >
-                  <span className="sr-only">
-                    {msg.sender === 'user' ? 'Você disse: ' : 'AcessiBus respondeu: '}
-                  </span>
-                  {msg.sender === 'agent' ? (
-                    <ReactMarkdown>{msg.text}</ReactMarkdown>
-                  ) : (
-                    msg.text
+              ) : (
+                <div className="chat-log" role="log" aria-live="off" aria-label="Histórico de mensagens">
+                  {messages.map((msg, idx) => {
+                    const userSpeechText = msg.sender === 'user' ? normalizeSpeechText(msg.text) : msg.text;
+                    const useSpokenText = userSpeechText !== msg.text;
+                    return (
+                      <div
+                        key={idx}
+                        className={`chat-bubble ${msg.sender} ${msg.sender === 'agent' ? 'markdown-body' : ''}`}
+                      >
+                        <span className="sr-only">
+                          {msg.sender === 'user' ? 'Você disse: ' : 'AcessiBus respondeu: '}
+                          {useSpokenText && userSpeechText}
+                        </span>
+                        {msg.sender === 'agent' ? (
+                          <ReactMarkdown rehypePlugins={[markdownSpeech]}>{msg.text}</ReactMarkdown>
+                        ) : useSpokenText ? (
+                          <span aria-hidden="true">{msg.text}</span>
+                        ) : (
+                          msg.text
+                        )}
+                      </div>
+                    );
+                  })}
+                  {isTyping && (
+                    <div className="chat-bubble agent" aria-hidden="true">
+                      <div className="typing-indicator" aria-hidden="true">
+                        <div className="typing-dot"></div>
+                        <div className="typing-dot"></div>
+                        <div className="typing-dot"></div>
+                      </div>
+                    </div>
                   )}
                 </div>
-              ))}
-              {isTyping && (
-                <div className="chat-bubble agent" aria-hidden="true">
-                  <div className="typing-indicator" aria-hidden="true">
-                    <div className="typing-dot"></div>
-                    <div className="typing-dot"></div>
-                    <div className="typing-dot"></div>
-                  </div>
-                </div>
               )}
-              <div ref={messagesEndRef} />
             </div>
-            <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-              {latestMessage?.sender === 'agent' && `AcessiBus respondeu: ${latestMessage.text}`}
+
+            <div className="sr-only chat-reply-announcement" role="status" aria-live="polite" aria-atomic="true">
+              {latestQuestion?.sender === 'user' && latestReply?.sender === 'agent' && (
+                <>
+                  <p>Você disse: {normalizeSpeechText(latestQuestion.text)}</p>
+                  <p>AcessiBus respondeu:</p>
+                  <ReactMarkdown
+                    allowedElements={['p', 'br', 'ul', 'ol', 'li']}
+                    components={{ ul: 'div', ol: 'div', li: 'div' }}
+                    unwrapDisallowed
+                  >
+                    {normalizeSpeechText(latestReply.text)}
+                  </ReactMarkdown>
+                </>
+              )}
             </div>
 
             <form className="chat-input-area" onSubmit={sendMessage}>
-              <label htmlFor="chat-input" className="chat-input-label">Escreva sua mensagem</label>
+              <label htmlFor="chat-input" className="sr-only">Mensagem</label>
               <button
                 ref={newChatBtnRef}
                 type="button"
@@ -1198,13 +1225,26 @@ export default function App() {
                 id="chat-input"
                 type="text"
                 className="chat-input"
+                placeholder="Escreva sua mensagem"
+                autoComplete="off"
+                enterKeyHint="send"
                 value={chatInput}
                 onChange={e => setChatInput(e.target.value)}
+                onKeyDown={event => {
+                  if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    void sendMessage();
+                  }
+                }}
               />
               <button
                 type="submit"
                 className="chat-send-btn"
                 aria-label="Enviar mensagem"
+                onClick={event => void sendMessage(event, true)}
+                onPointerDown={event => {
+                  if (document.activeElement === chatInputRef.current) event.preventDefault();
+                }}
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
                   <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
