@@ -1,10 +1,14 @@
 import json
 import os
 import re
+import threading
 import time
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 import requests
+
+_cache_lock = threading.Lock()
+_cache_mem: Optional[Dict[str, Any]] = None
 
 URBES_URL = "https://www.urbes.com.br/consulta-horarios"
 URBES_ITINERARIO_URL = "https://www.urbes.com.br/views/tools/itinerarios.php"
@@ -31,29 +35,39 @@ def _normalize_line_code(code: str) -> str:
 
 
 def _load_cache() -> Dict[str, Any]:
-    if not os.path.exists(CACHE_PATH):
-        return {"lines_index": {}, "lines_index_ts": 0, "schedules": {}, "itineraries": {}}
-    try:
-        with open(CACHE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            data.setdefault("lines_index", {})
-            data.setdefault("lines_index_ts", 0)
-            data.setdefault("schedules", {})
-            data.setdefault("itineraries", {})
-            return data
-    except Exception:
-        pass
-    return {"lines_index": {}, "lines_index_ts": 0, "schedules": {}, "itineraries": {}}
+    global _cache_mem
+    with _cache_lock:
+        if _cache_mem is not None:
+            return _cache_mem
+        if os.path.exists(CACHE_PATH):
+            try:
+                with open(CACHE_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    data.setdefault("lines_index", {})
+                    data.setdefault("lines_index_ts", 0)
+                    data.setdefault("schedules", {})
+                    data.setdefault("itineraries", {})
+                    _cache_mem = data
+                    return _cache_mem
+            except Exception:
+                pass
+        _cache_mem = {"lines_index": {}, "lines_index_ts": 0, "schedules": {}, "itineraries": {}}
+        return _cache_mem
 
 
 def _save_cache(data: Dict[str, Any]) -> None:
-    try:
-        os.makedirs(SESSIONS_DIR, exist_ok=True)
-        with open(CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-    except Exception as e:
-        print(f"[Urbes] Aviso ao salvar cache: {e}", flush=True)
+    global _cache_mem
+    with _cache_lock:
+        _cache_mem = data
+        try:
+            os.makedirs(SESSIONS_DIR, exist_ok=True)
+            tmp_path = f"{CACHE_PATH}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            os.replace(tmp_path, CACHE_PATH)
+        except Exception as e:
+            print(f"[Urbes] Aviso ao salvar cache: {e}", flush=True)
 
 
 def _fetch_lines_index(cache: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
@@ -389,9 +403,19 @@ def get_urbes_itinerary(linha: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def warmup_urbes_index() -> int:
+    """Pré-carrega o índice de linhas da Urbes em memória/disco no startup (evita cold-start no 1º pedido)."""
+    cache = _load_cache()
+    index = _fetch_lines_index(cache)
+    return len(index)
+
+
 def clear_urbes_cache() -> None:
-    try:
-        if os.path.exists(CACHE_PATH):
-            os.remove(CACHE_PATH)
-    except Exception:
-        pass
+    global _cache_mem
+    with _cache_lock:
+        _cache_mem = None
+        try:
+            if os.path.exists(CACHE_PATH):
+                os.remove(CACHE_PATH)
+        except Exception:
+            pass

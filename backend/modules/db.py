@@ -18,16 +18,24 @@ LEGACY_USERS_PATH = os.path.join(BASE_DIR, "users.json")
 
 _init_lock = threading.Lock()
 _initialized = False
+_thread_local = threading.local()
+
+
+def _configure_conn(conn: sqlite3.Connection) -> sqlite3.Connection:
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA mmap_size=67108864;")
+    return conn
 
 
 def _raw_connect() -> sqlite3.Connection:
     os.makedirs(SESSIONS_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA busy_timeout=5000;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
+    return _configure_conn(conn)
 
 
 def _migrate_legacy_users(conn: sqlite3.Connection) -> None:
@@ -209,8 +217,22 @@ def init_db() -> None:
 
 
 def connect() -> sqlite3.Connection:
+    """Retorna conexão SQLite persistente por thread (evita abrir/fechar conexão e reexecutar PRAGMAs a cada query)."""
     init_db()
-    return _raw_connect()
+    conn: Optional[sqlite3.Connection] = getattr(_thread_local, "conn", None)
+    if conn is not None:
+        try:
+            conn.execute("SELECT 1")
+            return conn
+        except sqlite3.Error:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            _thread_local.conn = None
+    conn = _raw_connect()
+    _thread_local.conn = conn
+    return conn
 
 
 # ============================================================================

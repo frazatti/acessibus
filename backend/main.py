@@ -101,14 +101,26 @@ async def _reminder_scheduler_loop():
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     scheduler_task = asyncio.create_task(_reminder_scheduler_loop())
+
+    async def _warmup():
+        try:
+            from modules.urbes import warmup_urbes_index
+            count = await asyncio.to_thread(warmup_urbes_index)
+            record_app_log("INFO", "startup", f"Índice da Urbes pré-aquecido ({count} entradas em memória).")
+        except Exception as e:
+            print(f"[Warmup] Aviso ao pré-aquecer Urbes: {e}", flush=True)
+
+    warmup_task = asyncio.create_task(_warmup())
     try:
         yield
     finally:
         scheduler_task.cancel()
-        try:
-            await scheduler_task
-        except asyncio.CancelledError:
-            pass
+        warmup_task.cancel()
+        for t in (scheduler_task, warmup_task):
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
         try:
             from acessibus.agent import aclose_http_client
             await aclose_http_client()
@@ -744,7 +756,7 @@ async def update_position(request: Request, payload: PositionRequest):
                 enviado = await inject_mock_gps(payload.sessionID, b_msg)
                 if enviado:
                     active_state["boarding_arrived_alerted"] = True
-                    save_session_state_only(payload.userID, payload.sessionID, active_state)
+                    await asyncio.to_thread(save_session_state_only, payload.userID, payload.sessionID, active_state)
                     record_app_log("INFO", "gps-boarding", f"{payload.sessionID}: chegou no embarque ({b_name}, {int(dist_boarding)}m)")
                     return {
                         "status": "boarding_arrived",
@@ -760,7 +772,7 @@ async def update_position(request: Request, payload: PositionRequest):
                 active_state["boarded_dist_to_target"] = distancia
                 active_state["last_dist_to_target"] = distancia
                 active_state["wrong_way_streak"] = 0
-                save_session_state_only(payload.userID, payload.sessionID, active_state)
+                await asyncio.to_thread(save_session_state_only, payload.userID, payload.sessionID, active_state)
                 record_app_log("INFO", "gps-boarding", f"{payload.sessionID}: embarque detectado (vel={speed_kmh} km/h, dist_emb={int(dist_boarding)}m)")
 
     # Registra distância inicial em trânsito e rastreia afastamento contínuo (ônibus no sentido contrário)
@@ -882,7 +894,8 @@ async def update_position(request: Request, payload: PositionRequest):
                             b_lat = active_state.get("boarding_lat")
                             b_lng = active_state.get("boarding_lng")
                             seg_dist = int(haversine(float(b_lat), float(b_lng), float(target_lat), float(target_lng))) if b_lat is not None and b_lng is not None else None
-                            recorded = record_transit_observation(
+                            recorded = await asyncio.to_thread(
+                                record_transit_observation,
                                 line_code=str(active_state.get("current_line") or ""),
                                 boarding_stop=str(active_state.get("boarding_stop_name") or ""),
                                 arrival_stop=str(target_stop_name or ""),
@@ -896,7 +909,7 @@ async def update_position(request: Request, payload: PositionRequest):
                                 active_state["telemetry_recorded"] = True
                         except Exception as tel_err:
                             print(f"[Telemetria] aviso ao registrar observação: {tel_err}", flush=True)
-                save_session_state_only(payload.userID, payload.sessionID, active_state)
+                await asyncio.to_thread(save_session_state_only, payload.userID, payload.sessionID, active_state)
             alert_summary = (
                 f"Alerta GPS ({event_kind}, estágio {next_stage}) para {payload.sessionID}: "
                 f"{int(distancia)}m até {target_stop_name} (vel={speed_kmh} km/h, raios={int(effective_proximity)}m/{int(effective_arrival)}m)"

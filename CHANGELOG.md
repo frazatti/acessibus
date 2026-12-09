@@ -4,6 +4,15 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.11.0] - 2026-12-09
+
+### Changed
+- **Otimização de desempenho do backend:**
+  - **SQLite (`backend/modules/db.py`):** conexão persistente por thread (`threading.local`) com `PRAGMA synchronous=NORMAL`, `temp_store=MEMORY` e `mmap_size=64MB`, eliminando reabertura de conexão e reexecução de `PRAGMA` a cada query.
+  - **Event loop sem bloqueios (`backend/main.py`):** gravações de estado e telemetria no `/update-position` movidas para `asyncio.to_thread` para nunca travar o streaming de áudio Live.
+  - **Cache da Urbes em memória + pré-aquecimento (`backend/modules/urbes.py`):** mantém `urbes_cache.json` em memória com escrita atômica (*write-through* via `.tmp` + `os.replace`) e pré-carrega o índice de linhas em background no startup (`lifespan`).
+  - **Uvicorn acelerado (`backend/requirements.txt`):** migrado para `uvicorn[standard]` (`uvloop` + `httptools` no Linux/Docker).
+
 ## [1.10.0] - 2026-12-08
 
 ### Added
