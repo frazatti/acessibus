@@ -1054,11 +1054,13 @@ export default function App() {
     : "Iniciar conversa por voz com o AcessiBus";
 
   return (
-    <div className="app-container">
-      <a href="#main-content" className="skip-link">Pular para o conteúdo principal</a>
+    <div className={screen === 'settings' ? 'app-container settings-container' : 'app-container'}>
+      <a href={screen === 'settings' ? '#screen-title' : '#main-content'} className="skip-link">
+        Pular para o conteúdo principal
+      </a>
       {/* Header */}
       <header className="header">
-        <AcessiBusLogo className="header-logo" alt="Logotipo AcessiBus" />
+        <AcessiBusLogo className="header-logo" alt="" />
 
         <div className="header-actions">
           <button
@@ -1082,9 +1084,9 @@ export default function App() {
         key={screen}
         ref={mainRef}
         id="main-content"
-        tabIndex={-1}
+        tabIndex={screen === 'settings' ? undefined : -1}
         aria-label={screen === 'text' ? "Página de conversa por chat" : undefined}
-        aria-labelledby="screen-title"
+        aria-labelledby={screen === 'settings' ? undefined : 'screen-title'}
         className={screen === 'audio' ? 'main-content' : screen === 'text' ? 'chat-container' : 'screen-content'}
       >
         {screen === 'audio' && (

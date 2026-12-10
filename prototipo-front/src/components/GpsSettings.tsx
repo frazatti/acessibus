@@ -37,7 +37,7 @@ export function GpsSettings({ status, enabled, onToggle, advanced, onSave, isMoc
     <div className="screen-panel">
       <label className="settings-check">
         <input type="checkbox" checked={enabled} onChange={event => onToggle(event.currentTarget.checked)} />
-        Usar minha localização
+        Usar minha localização por GPS
       </label>
       <p className="gps-status" role="status">{enabled ? status : 'Localização desativada.'}</p>
 
@@ -54,10 +54,10 @@ export function GpsSettings({ status, enabled, onToggle, advanced, onSave, isMoc
           <button type="submit">Salvar parâmetros</button>
         </form>
         <label className="settings-check">
-          <input type="checkbox" checked={isMocking} onChange={event => onToggleMock(event.currentTarget.checked)} />
+          <input type="checkbox" aria-describedby="gps-simulation-help" checked={isMocking} onChange={event => onToggleMock(event.currentTarget.checked)} />
           Simular viagem
         </label>
-        <p className="helper-text">Durante uma chamada, a simulação envia alertas de aproximação ao destino.</p>
+        <p id="gps-simulation-help" className="helper-text">Durante uma chamada, a simulação envia alertas de aproximação ao destino.</p>
       </details>
     </div>
   );

@@ -4,6 +4,12 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.12.3] - 2026-12-09
+
+### Alterado
+
+- Amplia a área de toque e dá contexto aos rótulos de Configurações. Ajusta a leitura de Nome e Usuário e usa a rolagem da página para os gestos do TalkBack.
+
 ## [1.12.2] - 2026-12-09
 
 ### Alterado
