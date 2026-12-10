@@ -14,6 +14,7 @@ services:
       - TEXT_MODEL=${TEXT_MODEL:-gemini-2.5-flash}
       - AUDIO_MODEL=${AUDIO_MODEL:-gemini-3.1-flash-live-preview}
       - ADMIN_TOKEN=${ADMIN_TOKEN:-}
+      - LOGFIRE_TOKEN=${LOGFIRE_TOKEN:-}
     # Porta 8000 NÃO está listada em 'ports', logo não é acessível de fora
     networks:
       - acessibus-net

@@ -35,6 +35,7 @@ MANAGED_ENV_KEYS = {
     "AUDIO_MODEL": {"secret": False, "default": "gemini-3.1-flash-live-preview", "label": "Modelo de Áudio (Live)"},
     "GOOGLE_API_KEY": {"secret": True, "default": "", "label": "Google Gemini API Key"},
     "GOOGLE_MAPS_KEY": {"secret": True, "default": "", "label": "Google Maps API Key"},
+    "LOGFIRE_TOKEN": {"secret": True, "default": "", "label": "Pydantic Logfire Write Token (opcional)"},
     "PROXIMITY_ALERT_METERS": {"secret": False, "default": "300", "label": "Distância Alerta Proximidade (m)"},
     "ARRIVAL_ALERT_METERS": {"secret": False, "default": "50", "label": "Distância Alerta Chegada (m)"},
     "ROUTES_TRAFFIC_AWARE": {"secret": False, "default": "false", "label": "Trânsito ao vivo no statusViagem (true=Pro / false=Essentials)"},

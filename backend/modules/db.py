@@ -212,6 +212,34 @@ def init_db() -> None:
                 ON reminders(user_id, status, trigger_at)
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS token_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    session_id TEXT,
+                    channel TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    ts INTEGER NOT NULL,
+                    day_date TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_token_usage_user_day
+                ON token_usage(user_id, day_date)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_token_usage_model_day
+                ON token_usage(model, day_date)
+                """
+            )
             _migrate_legacy_users(conn)
             conn.commit()
         _initialized = True
@@ -919,3 +947,136 @@ def pop_due_reminders_db(now_ts: Optional[int] = None) -> List[Dict[str, Any]]:
         )
         conn.commit()
     return [dict(r) for r in rows]
+
+
+# ============================================================================
+# Contabilização de Tokens por Usuário e Modelo (SQLite)
+# ============================================================================
+def record_token_usage_db(
+    user_id: str,
+    model: str,
+    channel: str,
+    input_tokens: int,
+    output_tokens: int,
+    total_tokens: Optional[int] = None,
+    session_id: Optional[str] = None,
+) -> None:
+    inp = max(0, int(input_tokens or 0))
+    out = max(0, int(output_tokens or 0))
+    tot = max(inp + out, int(total_tokens or 0))
+    if tot <= 0:
+        return
+    now_dt = now_br()
+    now_ts = int(now_dt.timestamp())
+    day_date = now_dt.strftime("%Y-%m-%d")
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO token_usage
+                (user_id, session_id, channel, model, input_tokens, output_tokens, total_tokens, ts, day_date)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(user_id or "anon")[:64],
+                str(session_id)[:80] if session_id else None,
+                str(channel or "text")[:24],
+                str(model or "unknown")[:80],
+                inp,
+                out,
+                tot,
+                now_ts,
+                day_date,
+            ),
+        )
+        conn.commit()
+
+
+def get_token_usage_summary_db(days: int = 30) -> Dict[str, Any]:
+    """Retorna consumo agregado de tokens (totais, por usuário, por modelo, usuário×modelo e diário)."""
+    cutoff = 0 if days <= 0 else int(time.time()) - int(days) * 86400
+    where_sql = "WHERE ts >= ?" if cutoff > 0 else ""
+    params: Tuple[Any, ...] = (cutoff,) if cutoff > 0 else ()
+
+    with connect() as conn:
+        tot_row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS requests,
+                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                   COALESCE(SUM(total_tokens), 0) AS total_tokens
+            FROM token_usage {where_sql}
+            """,
+            params,
+        ).fetchone()
+
+        by_user = conn.execute(
+            f"""
+            SELECT user_id,
+                   COUNT(*) AS requests,
+                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                   COALESCE(SUM(total_tokens), 0) AS total_tokens
+            FROM token_usage {where_sql}
+            GROUP BY user_id
+            ORDER BY total_tokens DESC
+            LIMIT 100
+            """,
+            params,
+        ).fetchall()
+
+        by_model = conn.execute(
+            f"""
+            SELECT model,
+                   channel,
+                   COUNT(*) AS requests,
+                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                   COALESCE(SUM(total_tokens), 0) AS total_tokens
+            FROM token_usage {where_sql}
+            GROUP BY model, channel
+            ORDER BY total_tokens DESC
+            LIMIT 50
+            """,
+            params,
+        ).fetchall()
+
+        by_user_model = conn.execute(
+            f"""
+            SELECT user_id,
+                   model,
+                   channel,
+                   COUNT(*) AS requests,
+                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                   COALESCE(SUM(total_tokens), 0) AS total_tokens
+            FROM token_usage {where_sql}
+            GROUP BY user_id, model, channel
+            ORDER BY total_tokens DESC
+            LIMIT 150
+            """,
+            params,
+        ).fetchall()
+
+        by_day = conn.execute(
+            f"""
+            SELECT day_date,
+                   COUNT(*) AS requests,
+                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                   COALESCE(SUM(total_tokens), 0) AS total_tokens
+            FROM token_usage {where_sql}
+            GROUP BY day_date
+            ORDER BY day_date DESC
+            LIMIT 14
+            """,
+            params,
+        ).fetchall()
+
+    return {
+        "days": days,
+        "totals": dict(tot_row) if tot_row else {"requests": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        "by_user": [dict(r) for r in by_user],
+        "by_model": [dict(r) for r in by_model],
+        "by_user_model": [dict(r) for r in by_user_model],
+        "by_day": [dict(r) for r in by_day],
+    }

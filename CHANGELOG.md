@@ -4,6 +4,13 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.12.0] - 2026-12-09
+
+### Added
+- **Transcrição automática das chamadas de voz (`backend/modules/runner.py`):** captura `input_transcription` e `output_transcription` do Gemini Live, salva cada turno de voz na tabela `messages` do SQLite (integrado ao `buscarHistoricoConversa`), envia eventos `TRANSCRIPT` via WebSocket e registra no Logfire quando ativo.
+- **Integração Pydantic Logfire (`backend/modules/observability.py`):** ativa automaticamente via `LOGFIRE_TOKEN` (no `.env` ou Backoffice), coletando apenas spans do Google ADK (chamadas de modelo LLM, tool calls com argumentos/retornos, transcrições de voz e uso de tokens), sem poluir com rotas HTTP comuns (`/login`, `/session`, `/update-position`).
+- **Medição de uso de tokens por usuário e modelo (`token_usage` no SQLite + aba "Tokens & IA" no `/backoffice/`):** contabiliza tokens de entrada/saída/total em chat de texto, voz Live e compactação de histórico, com filtros (`24h`, `7d`, `30d`, `Tudo`) e visão agregada por usuário, por modelo e usuário × modelo em `GET /backoffice/tokens`.
+
 ## [1.11.1] - 2026-12-09
 
 ### Fixed

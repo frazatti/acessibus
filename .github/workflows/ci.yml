@@ -58,6 +58,7 @@ jobs:
             backend/modules/db.py \
             backend/modules/favorites.py \
             backend/modules/maps_cache.py \
+            backend/modules/observability.py \
             backend/modules/runner.py \
             backend/modules/persistence.py \
             backend/modules/time_utils.py \

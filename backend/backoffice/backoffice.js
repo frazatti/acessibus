@@ -1,6 +1,7 @@
 const STORAGE_KEY = 'acessibus_admin_token';
 let currentTab = 'overview';
 let currentLogLevel = 'ALL';
+let currentTokenDays = 30;
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -113,6 +114,11 @@ async function renderOverview() {
         <div class="kpi-label">Latência Média (APIs)</div>
         <div class="kpi-value" style="font-size:1.15rem">${data.latencies?.maps_routes?.count ? `${data.latencies.maps_routes.avg_ms} ms` : '—'}</div>
         <div class="kpi-sub">Routes p95: ${data.latencies?.maps_routes?.p95_ms ?? 0} ms · Places: ${data.latencies?.maps_places?.avg_ms ?? 0} ms · Urbes: ${data.latencies?.urbes?.avg_ms ?? 0} ms</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Tokens (30 dias)</div>
+        <div class="kpi-value">${Number(data.tokens_30d_total ?? 0).toLocaleString('pt-BR')}</div>
+        <div class="kpi-sub">${Number(data.tokens_30d_requests ?? 0).toLocaleString('pt-BR')} chamadas · Logfire: ${data.logfire_enabled ? 'Ativo' : 'Off'}</div>
       </div>
     </div>
 
@@ -459,6 +465,122 @@ async function renderUsers() {
   });
 }
 
+async function renderTokens() {
+  const data = await api(`tokens?days=${encodeURIComponent(currentTokenDays)}`);
+  const fmt = (n) => Number(n || 0).toLocaleString('pt-BR');
+
+  const periods = [
+    [1, '24h'],
+    [7, '7 dias'],
+    [30, '30 dias'],
+    [0, 'Tudo'],
+  ];
+  const periodBtns = periods.map(([val, lbl]) => `
+    <button type="button" class="btn ${currentTokenDays === val ? 'btn-primary' : ''} btn-token-days" data-days="${val}">${lbl}</button>
+  `).join('');
+
+  const userRows = data.by_user.length
+    ? data.by_user.map((u) => `
+        <tr>
+          <td><code>${escapeHtml(u.user_id)}</code></td>
+          <td>${fmt(u.requests)}</td>
+          <td>${fmt(u.input_tokens)}</td>
+          <td>${fmt(u.output_tokens)}</td>
+          <td><strong>${fmt(u.total_tokens)}</strong></td>
+        </tr>
+      `).join('')
+    : `<tr><td colspan="5" style="color:var(--muted);text-align:center;">Nenhum consumo registrado neste período.</td></tr>`;
+
+  const modelRows = data.by_model.length
+    ? data.by_model.map((m) => `
+        <tr>
+          <td><code>${escapeHtml(m.model)}</code></td>
+          <td><span class="badge">${escapeHtml(m.channel)}</span></td>
+          <td>${fmt(m.requests)}</td>
+          <td>${fmt(m.input_tokens)}</td>
+          <td>${fmt(m.output_tokens)}</td>
+          <td><strong>${fmt(m.total_tokens)}</strong></td>
+        </tr>
+      `).join('')
+    : `<tr><td colspan="6" style="color:var(--muted);text-align:center;">Nenhum consumo registrado neste período.</td></tr>`;
+
+  const userModelRows = data.by_user_model.length
+    ? data.by_user_model.map((r) => `
+        <tr>
+          <td><code>${escapeHtml(r.user_id)}</code></td>
+          <td><code>${escapeHtml(r.model)}</code></td>
+          <td><span class="badge">${escapeHtml(r.channel)}</span></td>
+          <td>${fmt(r.requests)}</td>
+          <td>${fmt(r.input_tokens)}</td>
+          <td>${fmt(r.output_tokens)}</td>
+          <td><strong>${fmt(r.total_tokens)}</strong></td>
+        </tr>
+      `).join('')
+    : `<tr><td colspan="7" style="color:var(--muted);text-align:center;">Sem dados detalhados neste período.</td></tr>`;
+
+  $('#tab-tokens').innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;margin-bottom:1rem;">
+      <div class="hint" style="margin:0;">Pydantic Logfire: <strong>${data.logfire_enabled ? 'Conectado (enviando traces ADK/FastAPI/httpx)' : 'Desativado (configure LOGFIRE_TOKEN no .env)'}</strong></div>
+      <div class="actions-row">${periodBtns}</div>
+    </div>
+
+    <div class="grid" style="margin-bottom:1.25rem;">
+      <div class="card">
+        <div class="kpi-label">Total de Tokens</div>
+        <div class="kpi-value">${fmt(data.totals.total_tokens)}</div>
+        <div class="kpi-sub">${fmt(data.totals.requests)} chamadas LLM</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Tokens de Entrada (Input)</div>
+        <div class="kpi-value">${fmt(data.totals.input_tokens)}</div>
+        <div class="kpi-sub">Prompts + áudio/contexto</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Tokens de Saída (Output)</div>
+        <div class="kpi-value">${fmt(data.totals.output_tokens)}</div>
+        <div class="kpi-sub">Respostas + tool calls</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:1.25rem;">
+      <h3>Consumo por Usuário</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Usuário</th><th>Chamadas</th><th>Entrada</th><th>Saída</th><th>Total</th></tr></thead>
+          <tbody>${userRows}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:1.25rem;">
+      <h3>Consumo por Modelo</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Modelo</th><th>Canal</th><th>Chamadas</th><th>Entrada</th><th>Saída</th><th>Total</th></tr></thead>
+          <tbody>${modelRows}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Detalhamento: Usuário × Modelo</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Usuário</th><th>Modelo</th><th>Canal</th><th>Chamadas</th><th>Entrada</th><th>Saída</th><th>Total</th></tr></thead>
+          <tbody>${userModelRows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  $$('.btn-token-days').forEach((btn) => {
+    btn.onclick = () => {
+      currentTokenDays = Number(btn.dataset.days);
+      renderTokens();
+    };
+  });
+}
+
 async function renderLogs() {
   const data = await api(`logs?level=${encodeURIComponent(currentLogLevel)}&limit=100`);
   const badgeClass = (lvl) => (lvl === 'ERROR' ? 'err' : lvl === 'WARN' ? 'warn' : 'ok');
@@ -546,6 +668,7 @@ async function loadCurrentTab() {
     else if (currentTab === 'env') await renderEnv();
     else if (currentTab === 'sessions') await renderSessions();
     else if (currentTab === 'users') await renderUsers();
+    else if (currentTab === 'tokens') await renderTokens();
     else if (currentTab === 'logs') await renderLogs();
     else if (currentTab === 'audit') await renderAudit();
   } catch (err) {

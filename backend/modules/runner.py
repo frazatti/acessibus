@@ -110,9 +110,43 @@ def record_user_telemetry(
 
     state["gps_trail"] = trail
 
+async def _record_usage_async(
+    user_id: str,
+    session_id: Optional[str],
+    channel: str,
+    model: str,
+    usage_meta,
+) -> None:
+    if not usage_meta:
+        return
+    try:
+        inp = int(getattr(usage_meta, "prompt_token_count", 0) or 0)
+        out = int(getattr(usage_meta, "candidates_token_count", 0) or 0)
+        tot = int(getattr(usage_meta, "total_token_count", 0) or (inp + out))
+        if tot <= 0:
+            return
+        from modules.db import record_token_usage_db
+        from modules.observability import log_token_usage_event
+        await asyncio.to_thread(
+            record_token_usage_db,
+            user_id=user_id,
+            model=str(model or "unknown"),
+            channel=channel,
+            input_tokens=inp,
+            output_tokens=out,
+            total_tokens=tot,
+            session_id=session_id,
+        )
+        log_token_usage_event(user_id, session_id, channel, str(model or "unknown"), inp, out, tot)
+    except Exception as e:
+        print(f"[Tokens] Aviso ao registrar uso de tokens: {e}", flush=True)
+
+
 async def _compact_overflow_history(
     prev_summary: str,
     overflow_turns: list,
+    user_id: str = "admin",
+    session_id: Optional[str] = None,
 ) -> str:
     """Compacta turnos antigos que saíram da janela deslizante em um resumo enxuto (economiza tokens)."""
     try:
@@ -141,6 +175,7 @@ async def _compact_overflow_history(
             model=model,
             contents=prompt,
         )
+        await _record_usage_async(user_id, session_id, "compaction", model, getattr(resp, "usage_metadata", None))
         text = (getattr(resp, "text", None) or "").strip()
         if text:
             return text[:1200]
@@ -189,7 +224,9 @@ async def process_text_message(data: ChatRequest, isAudio: Optional[bool] = Fals
         if overflow_count - summarized_count >= 4 or (summarized_count == 0 and overflow_count > 0):
             new_overflow = messages[summarized_count:overflow_count]
             prev_summary = str(initial_state.get("conversation_summary", "") or "")
-            initial_state["conversation_summary"] = await _compact_overflow_history(prev_summary, new_overflow)
+            initial_state["conversation_summary"] = await _compact_overflow_history(
+                prev_summary, new_overflow, user_id=data.userID, session_id=data.sessionID
+            )
             initial_state["summarized_count"] = overflow_count
         recent_messages = messages[-max_turns:]
     else:
@@ -251,11 +288,15 @@ async def process_text_message(data: ChatRequest, isAudio: Optional[bool] = Fals
     new_message_content = Content(role="user", parts=[Part(text=data.message)]) 
 
     # O Runner vai processar a new_message considerando o history que injetamos acima
+    text_model_name = str(getattr(acessiBusTextAgent, "model", None) or os.getenv("TEXT_MODEL", "gemini-2.5-flash"))
     async for event in runner.run_async(
         user_id=data.userID,
         session_id=data.sessionID,
         new_message=new_message_content
     ):
+        usage_meta = getattr(event, "usage_metadata", None)
+        if usage_meta:
+            await _record_usage_async(data.userID, data.sessionID, "text", text_model_name, usage_meta)
         # Extrai o texto dos chunks da resposta
         if event.content and event.content.parts:
             for part in event.content.parts:
@@ -371,6 +412,31 @@ async def process_audio_stream(
         finally:
             queue.close()
 
+    user_transcript_parts: list[str] = []
+    agent_transcript_parts: list[str] = []
+    audio_model_name = str(getattr(acessiBusAudioAgent, "model", None) or os.getenv("AUDIO_MODEL", "gemini-3.1-flash-live-preview"))
+
+    async def flush_voice_turn() -> None:
+        u_txt = " ".join(p.strip() for p in user_transcript_parts if p and p.strip()).strip()
+        a_txt = " ".join(p.strip() for p in agent_transcript_parts if p and p.strip()).strip()
+        user_transcript_parts.clear()
+        agent_transcript_parts.clear()
+        if not u_txt and not a_txt:
+            return
+        try:
+            await asyncio.to_thread(
+                save_interaction,
+                userID,
+                sessionID,
+                u_txt or "[Áudio do usuário]",
+                a_txt or "[Resposta em áudio]",
+                dict(session.state),
+            )
+            from modules.observability import log_voice_transcript
+            log_voice_transcript(userID, sessionID, u_txt, a_txt)
+        except Exception as tr_err:
+            print(f"[Transcrição] Aviso ao salvar turno de voz: {tr_err}", flush=True)
+
     async def send_to_ws():
         try:
             # Desliga o VAD automático do Gemini Live: o modelo só escuta entre START e END (elimina fala espontânea por eco/ruído)
@@ -388,8 +454,41 @@ async def process_audio_stream(
                 live_request_queue=queue,
                 run_config=live_run_config,
             ):
+                usage_meta = getattr(event, "usage_metadata", None)
+                if usage_meta:
+                    await _record_usage_async(userID, sessionID, "audio", audio_model_name, usage_meta)
+
                 if getattr(event, "interrupted", False):
                     await websocket.send_text(json.dumps({"type": "INTERRUPTED"}))
+
+                in_tr = getattr(event, "input_transcription", None)
+                if in_tr and getattr(in_tr, "text", None):
+                    txt = str(in_tr.text)
+                    user_transcript_parts.append(txt)
+                    try:
+                        await websocket.send_text(json.dumps({
+                            "type": "TRANSCRIPT",
+                            "sender": "user",
+                            "text": txt,
+                            "finished": bool(getattr(in_tr, "finished", False)),
+                        }, ensure_ascii=False))
+                    except Exception:
+                        pass
+
+                out_tr = getattr(event, "output_transcription", None)
+                if out_tr and getattr(out_tr, "text", None):
+                    txt = str(out_tr.text)
+                    agent_transcript_parts.append(txt)
+                    try:
+                        await websocket.send_text(json.dumps({
+                            "type": "TRANSCRIPT",
+                            "sender": "agent",
+                            "text": txt,
+                            "finished": bool(getattr(out_tr, "finished", False)),
+                        }, ensure_ascii=False))
+                    except Exception:
+                        pass
+
                 if hasattr(event, "content") and event.content and event.content.parts:
                     for part in event.content.parts:
                         # Para Audio puro, o agent responde com inline_data.data
@@ -397,6 +496,9 @@ async def process_audio_stream(
                             await websocket.send_bytes(part.inline_data.data)
                         elif part.text:
                             print(f"Recebendo resposta em TEXTO: {part.text}")
+
+                if getattr(event, "turn_complete", False):
+                    await flush_voice_turn()
         except Exception as e:
             if "1000" in str(e):
                 print("Assistente encerrou a transmissão (Tudo OK).")
@@ -409,11 +511,12 @@ async def process_audio_stream(
     try:
         await asyncio.gather(receive_from_ws(), send_to_ws())
     finally:
+        await flush_voice_turn()
         active_audio_sessions.pop(sessionID, None)
         active_sessions.pop(sessionID, None)
         # Persiste o estado consolidado no SQLite sem criar mensagens artificiais no histórico
         from modules.db import save_session_state_only
-        save_session_state_only(userID, sessionID, session.state)
+        await asyncio.to_thread(save_session_state_only, userID, sessionID, dict(session.state))
 
 async def inject_mock_gps(sessionID: str, message: str):
     queue = active_audio_sessions.get(sessionID)

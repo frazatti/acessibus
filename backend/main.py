@@ -43,6 +43,7 @@ from modules.db import (
     create_backup_file,
     create_reminder_db,
     get_telemetry_summary,
+    get_token_usage_summary_db,
     init_db,
     list_reminders_db,
     pop_due_reminders_db,
@@ -132,6 +133,10 @@ async def _lifespan(_app: FastAPI):
 limiter = Limiter(key_func=get_remote_address)
 app = FastAPI(lifespan=_lifespan)
 
+# Ativa Pydantic Logfire (OpenTelemetry) automaticamente se LOGFIRE_TOKEN estiver configurado
+from modules.observability import is_logfire_enabled, setup_observability
+setup_observability(app)
+
 _raw_origins = os.getenv(
     "ALLOWED_ORIGINS",
     "https://acessibus.org,http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000",
@@ -196,18 +201,22 @@ async def admin_overview(request: Request):
     from modules.maps_cache import get_cache_stats
 
     telemetry = get_telemetry_summary()
+    tokens_30d = get_token_usage_summary_db(days=30)
     return {
         "ok": True,
         "uptime_sec": int(time.time() - START_TIME),
         "maintenance": is_maintenance_mode(),
         "allow_registration": is_registration_enabled(),
         "require_auth": is_auth_required(),
+        "logfire_enabled": is_logfire_enabled(),
         "active_audio_sessions": len(active_audio_sessions),
         "active_sessions": len(active_sessions),
         "persisted_sessions": count_persisted_sessions_db(),
         "users_count": len(list_users()),
         "telemetry_samples": telemetry["total_samples"],
         "telemetry_lines": telemetry["distinct_lines"],
+        "tokens_30d_total": tokens_30d["totals"]["total_tokens"],
+        "tokens_30d_requests": tokens_30d["totals"]["requests"],
         "latencies": get_latency_stats(),
         "text_model": os.getenv("TEXT_MODEL", "gemini-2.5-flash"),
         "audio_model": os.getenv("AUDIO_MODEL", "gemini-3.1-flash-live-preview"),
@@ -229,6 +238,8 @@ class EnvUpdateRequest(BaseModel):
 async def admin_update_env(request: Request, payload: EnvUpdateRequest):
     ip = require_admin(request)
     changed = save_runtime_env(payload.updates)
+    if "LOGFIRE_TOKEN" in changed and not is_logfire_enabled():
+        setup_observability(app)
     from acessibus.agent import reload_agent_config
     reloaded = reload_agent_config()
     record_audit("update-env", ", ".join(f"{k}={v}" for k, v in changed.items()) or "sem alterações", ip)
@@ -413,6 +424,14 @@ async def admin_audit(request: Request):
 async def admin_logs(request: Request, level: str = "ALL", limit: int = 100):
     require_admin(request)
     return {"logs": list_app_logs(level=level, limit=limit)}
+
+
+@app.get("/backoffice/tokens")
+async def backoffice_tokens(request: Request, days: int = 30):
+    require_admin(request)
+    summary = get_token_usage_summary_db(days=days)
+    summary["logfire_enabled"] = is_logfire_enabled()
+    return summary
 
 
 # ============================================================================
