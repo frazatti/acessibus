@@ -28,6 +28,11 @@ def setup_observability(app: Any = None) -> bool:
         return False
 
     try:
+        # Habilita captura de prompts, respostas e args/retornos de tools no Google ADK
+        # (respeita override explícito via env caso o operador queira desligar com "false")
+        os.environ.setdefault("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "true")
+        os.environ.setdefault("ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", "true")
+
         def _only_ai_traces(info: Any) -> float:
             """Mantém apenas traces que realmente chamam modelos/tools ADK ou eventos de IA (descarta /health, /login, /session, /update-position)."""
             scope = getattr(getattr(info.span, "instrumentation_scope", None), "name", "") or ""

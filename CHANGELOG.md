@@ -4,6 +4,11 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.12.6] - 2026-12-10
+
+### Changed
+- **Captura de conteúdo das mensagens no Logfire (`backend/modules/observability.py`):** define `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` e `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=true` por padrão quando `LOGFIRE_TOKEN` está ativo, permitindo visualizar mensagens do usuário, respostas do modelo e argumentos/retornos das tools nos spans do Google ADK no Logfire.
+
 ## [1.12.5] - 2026-12-10
 
 ### Fixed
