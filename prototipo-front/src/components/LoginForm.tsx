@@ -21,17 +21,17 @@ export function LoginForm({ headingRef, fields, onFieldsChange, onSubmit, loginE
     <div className="auth-form-wrap">
       <div className="auth-form-header">
         <h1 id="login-form-title" ref={headingRef} tabIndex={-1}>Entrar no AcessiBus</h1>
-        <p>Informe seu usuário e sua senha.</p>
       </div>
 
-      <form className="login-form" aria-labelledby="login-form-title" onSubmit={onSubmit}>
+      <form className="login-form" onSubmit={onSubmit}>
         <div className="input-group">
-          <label htmlFor="login-username">Usuário</label>
+          <label htmlFor="login-username" aria-hidden="true">Usuário</label>
           <input
             id="login-username"
-              name="username"
-              autoCapitalize="none"
-              spellCheck={false}
+            name="username"
+            aria-label="Digite seu usuário"
+            autoCapitalize="none"
+            spellCheck={false}
             type="text"
             autoComplete="username"
             value={fields.username}
@@ -41,11 +41,12 @@ export function LoginForm({ headingRef, fields, onFieldsChange, onSubmit, loginE
         </div>
 
         <div className="input-group">
-          <label htmlFor="login-password">Senha</label>
+          <label htmlFor="login-password" aria-hidden="true">Senha</label>
           <div className="password-wrapper">
             <input
               id="login-password"
-                name="password"
+              name="password"
+              aria-label="Digite sua senha"
               type={showPassword ? "text" : "password"}
               autoComplete="current-password"
               value={fields.password}

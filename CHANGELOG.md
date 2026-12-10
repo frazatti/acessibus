@@ -4,10 +4,34 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
-## [1.12.1] - 2026-12-10
+## [1.12.5] - 2026-12-10
 
 ### Fixed
 - **Filtro de spans no Pydantic Logfire (`backend/modules/observability.py`):** adicionado *tail sampling* (`SamplingOptions(tail=...)`) e `metrics=False` para descartar spans nativos do FastAPI 0.133+ (`GET /health`, `/login`, `/session`, `/update-position`, `/backoffice/*`), enviando ao Logfire apenas traces que efetivamente acionam o Google ADK (modelos LLM, tool calls, transcrições e `llm_token_usage`).
+
+## [1.12.4] - 2026-12-09
+
+### Alterado
+
+- Mantém os rótulos visíveis “Usuário” e “Senha” no login e anuncia “Digite seu usuário” e “Digite sua senha” nos campos para leitores de tela.
+
+## [1.12.3] - 2026-12-09
+
+### Alterado
+
+- Amplia a área de toque e dá contexto aos rótulos de Configurações. Ajusta a leitura de Nome e Usuário e usa a rolagem da página para os gestos do TalkBack.
+
+## [1.12.2] - 2026-12-09
+
+### Alterado
+
+- Prioriza o formulário de login na ordem de leitura, simplifica os rótulos e reposiciona a descrição conforme o tamanho da tela.
+
+## [1.12.1] - 2026-12-09
+
+### Alterado
+
+- Adota Atkinson Hyperlegible como fonte base do aplicativo.
 
 ## [1.12.0] - 2026-12-09
 

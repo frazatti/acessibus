@@ -2,6 +2,9 @@ import { useState, type ReactNode, type Ref } from 'react';
 import { AppVersion } from './AppVersion';
 import { textSizes, type Preferences } from '../preferences';
 
+// O Firefox no Android usa os limites do texto para encontrá-lo por toque.
+const accountRowTrailingSpace = ' '.repeat(160);
+
 interface SettingsScreenProps {
   headingRef: Ref<HTMLHeadingElement>;
   account: { name: string; userId: string };
@@ -28,17 +31,17 @@ export function SettingsScreen({ headingRef, account, preferences, onChange, onL
 
   return (
     <div className="screen-layout settings-layout">
-      <h1 ref={headingRef} tabIndex={-1}>
-        <span id="screen-title">Configurações</span>
+      <h1 id="screen-title" ref={headingRef} tabIndex={-1}>
+        Configurações
         <span className="sr-only">. Para rolar para baixo e ver mais opções, deslize dois dedos para cima.</span>
       </h1>
 
       <section className="settings-section" aria-labelledby="settings-account">
         <h2 id="settings-account">Conta</h2>
-        <dl className="account-details">
-          <dt>Nome</dt><dd>{account.name}</dd>
-          <dt>Usuário</dt><dd>{account.userId}</dd>
-        </dl>
+        <div>
+          <p className="account-detail">{`Nome: ${account.name}${accountRowTrailingSpace}`}</p>
+          <p className="account-detail">{`Usuário: ${account.userId}${accountRowTrailingSpace}`}</p>
+        </div>
       </section>
 
       <section className="settings-section" aria-labelledby="settings-accessibility">
@@ -50,6 +53,7 @@ export function SettingsScreen({ headingRef, account, preferences, onChange, onL
             return (
               <label key={theme} className="settings-check">
                 <input type="radio" name="theme" value={darkMode ? 'dark' : 'light'}
+                  aria-label={`Tema: ${theme}`}
                   checked={preferences.darkMode === darkMode}
                   onChange={() => onChange({ darkMode }, `Tema ${theme.toLowerCase()} ativado.`)} />
                 {theme}
@@ -67,6 +71,7 @@ export function SettingsScreen({ headingRef, account, preferences, onChange, onL
                   type="radio"
                   name="contrast"
                   value={highContrast ? 'high' : 'default'}
+                  aria-label={`Contraste: ${contrast}`}
                   checked={preferences.highContrast === highContrast}
                   onChange={() => onChange({ highContrast }, highContrast ? 'Alto contraste ativado.' : 'Contraste padrão ativado.')}
                 />
@@ -80,6 +85,7 @@ export function SettingsScreen({ headingRef, account, preferences, onChange, onL
           {(Object.keys(textSizes) as Preferences['textSize'][]).map(textSize => (
             <label key={textSize} className="settings-check">
               <input type="radio" name="text-size" value={textSize}
+                aria-label={`Tamanho do texto: ${textSizes[textSize]}`}
                 checked={preferences.textSize === textSize}
                 onChange={() => onChange({ textSize }, `Tamanho do texto: ${textSizes[textSize]}.`)} />
               {textSizes[textSize]}
@@ -93,7 +99,7 @@ export function SettingsScreen({ headingRef, account, preferences, onChange, onL
               const micSound = event.currentTarget.checked;
               onChange({ micSound }, micSound ? 'Som do microfone ativado.' : 'Som do microfone desativado.');
             }} />
-            Tocar um som
+            Tocar um som ao ligar ou desligar o microfone
           </label>
           {typeof navigator.vibrate === 'function' && (
             <label className="settings-check">
@@ -101,7 +107,7 @@ export function SettingsScreen({ headingRef, account, preferences, onChange, onL
                 const micVibration = event.currentTarget.checked;
                 onChange({ micVibration }, micVibration ? 'Vibração do microfone ativada.' : 'Vibração do microfone desativada.');
               }} />
-              Vibrar
+              Vibrar ao ligar ou desligar o microfone
             </label>
           )}
         </fieldset>

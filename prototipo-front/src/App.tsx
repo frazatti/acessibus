@@ -994,24 +994,33 @@ export default function App() {
       52, 74, 98, 60, 40, 82, 58, 36, 64, 46, 30, 50, 28, 20
     ];
 
+    const description = 'Consulte linhas, acompanhe seu trajeto em tempo real e receba alertas sonoros de proximidade com autonomia.';
+
     return (
       <div className="auth-shell">
         <a href="#login-username" className="skip-link">Ir para o login</a>
+
+        <main id="login-main" className="auth-form-side">
+          <LoginForm
+            headingRef={loginHeadingRef}
+            fields={loginFields}
+            onFieldsChange={setLoginFields}
+            onSubmit={handleLogin}
+            loginError={loginError}
+            isLoggingIn={isLoggingIn}
+          />
+        </main>
 
         {/* Ondas/barras de voz estáticas integrando o fundo das duas colunas */}
         <aside className="auth-brand" aria-label="Apresentação institucional do AcessiBus">
           <div className="auth-brand-copy">
             <div className="auth-brand-logo-wrap">
-              <AcessiBusLogo />
+              <AcessiBusLogo alt="" />
             </div>
 
-            <h2 className="auth-headline">
-              Transporte público guiado por voz.
+            <h2 className="auth-headline" tabIndex={-1}>
+              <span>Transporte público guiado por voz.</span>
             </h2>
-
-            <p className="auth-lead">
-              Consulte linhas, acompanhe seu trajeto em tempo real e receba alertas sonoros de proximidade com autonomia.
-            </p>
           </div>
 
           {/* Composição gráfica editorial estática: espectro de voz em 3 tons de azul */}
@@ -1029,19 +1038,12 @@ export default function App() {
               })}
             </div>
           </div>
+          <p className="auth-brand-description">{description}</p>
         </aside>
 
-        <main id="login-main" className="auth-form-side" aria-labelledby="login-form-title">
-          <LoginForm
-            headingRef={loginHeadingRef}
-            fields={loginFields}
-            onFieldsChange={setLoginFields}
-            onSubmit={handleLogin}
-            loginError={loginError}
-            isLoggingIn={isLoggingIn}
-          />
-        </main>
-        <AppVersion />
+        <AppVersion>
+          <p className="auth-footer-description">{description}</p>
+        </AppVersion>
       </div>
     );
   }
@@ -1052,11 +1054,13 @@ export default function App() {
     : "Iniciar conversa por voz com o AcessiBus";
 
   return (
-    <div className="app-container">
-      <a href="#main-content" className="skip-link">Pular para o conteúdo principal</a>
+    <div className={screen === 'settings' ? 'app-container settings-container' : 'app-container'}>
+      <a href={screen === 'settings' ? '#screen-title' : '#main-content'} className="skip-link">
+        Pular para o conteúdo principal
+      </a>
       {/* Header */}
       <header className="header">
-        <AcessiBusLogo className="header-logo" alt="Logotipo AcessiBus" />
+        <AcessiBusLogo className="header-logo" alt="" />
 
         <div className="header-actions">
           <button
@@ -1080,9 +1084,9 @@ export default function App() {
         key={screen}
         ref={mainRef}
         id="main-content"
-        tabIndex={-1}
+        tabIndex={screen === 'settings' ? undefined : -1}
         aria-label={screen === 'text' ? "Página de conversa por chat" : undefined}
-        aria-labelledby="screen-title"
+        aria-labelledby={screen === 'settings' ? undefined : 'screen-title'}
         className={screen === 'audio' ? 'main-content' : screen === 'text' ? 'chat-container' : 'screen-content'}
       >
         {screen === 'audio' && (
