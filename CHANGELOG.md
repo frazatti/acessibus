@@ -11,6 +11,20 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 - **Integração Pydantic Logfire (`backend/modules/observability.py`):** ativa automaticamente via `LOGFIRE_TOKEN` (no `.env` ou Backoffice), coletando apenas spans do Google ADK (chamadas de modelo LLM, tool calls com argumentos/retornos, transcrições de voz e uso de tokens), sem poluir com rotas HTTP comuns (`/login`, `/session`, `/update-position`).
 - **Medição de uso de tokens por usuário e modelo (`token_usage` no SQLite + aba "Tokens & IA" no `/backoffice/`):** contabiliza tokens de entrada/saída/total em chat de texto, voz Live e compactação de histórico, com filtros (`24h`, `7d`, `30d`, `Tudo`) e visão agregada por usuário, por modelo e usuário × modelo em `GET /backoffice/tokens`.
 
+## [1.11.3] - 2026-12-09
+
+### Alterado
+
+- Aplica o azul-marinho da paleta ao botão do microfone nos temas claro e escuro e ajusta o halo para deixar o fundo visível.
+- Simplifica a instrução do assistente por voz para “Toque no microfone e diga para onde quer ir.”
+
+## [1.11.2] - 2026-12-09
+
+### Corrigido
+
+- Planeja rotas por horário de chegada com antecedência opcional. Considera a caminhada final e exclui rotas e alternativas cuja chegada a tempo não pode ser confirmada.
+- Converte os horários do Maps para o fuso de Sorocaba antes de repassá-los ao agente e consulta a tabela da Urbes com a data e a hora do embarque planejado.
+
 ## [1.11.1] - 2026-12-09
 
 ### Fixed
