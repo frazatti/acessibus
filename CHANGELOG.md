@@ -4,6 +4,12 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.12.2] - 2026-12-09
+
+### Alterado
+
+- Prioriza o formulário de login na ordem de leitura, simplifica os rótulos e reposiciona a descrição conforme o tamanho da tela.
+
 ## [1.12.1] - 2026-12-09
 
 ### Alterado
