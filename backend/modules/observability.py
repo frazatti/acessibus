@@ -28,16 +28,25 @@ def setup_observability(app: Any = None) -> bool:
         return False
 
     try:
+        def _only_ai_traces(info: Any) -> float:
+            """Mantém apenas traces que realmente chamam modelos/tools ADK ou eventos de IA (descarta /health, /login, /session, /update-position)."""
+            scope = getattr(getattr(info.span, "instrumentation_scope", None), "name", "") or ""
+            if scope in ("gcp.vertex.agent", "logfire"):
+                return 1.0
+            return 0.0
+
         logfire.configure(
             token=token,
             service_name=os.getenv("LOGFIRE_SERVICE_NAME", "acessibus-backend"),
             environment=os.getenv("LOGFIRE_ENV", "production"),
             send_to_logfire=True,
+            metrics=False,
+            sampling=logfire.SamplingOptions(tail=_only_ai_traces),
         )
 
         _logfire_mod = logfire
         _logfire_enabled = True
-        print("[Observability] Pydantic Logfire ativado (somente ADK: modelos LLM, tool calls e tokens).", flush=True)
+        print("[Observability] Pydantic Logfire ativado (tail sampling: somente chamadas de IA/ADK e tokens).", flush=True)
         return True
     except Exception as e:
         print(f"[Observability] Erro ao inicializar Logfire: {e}", flush=True)
