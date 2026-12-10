@@ -1,6 +1,6 @@
 :root {
   /* Tipografia */
-  --font-body: 'Merriweather', Georgia, serif;
+  --font-body: 'Atkinson Hyperlegible', system-ui, sans-serif;
   --font-heading: 'Raleway', system-ui, sans-serif;
 
   /* Tema Claro Editorial (Padrão) — paleta da logo (#050B1B, #005191, #FEFEFE) com brancos neutros (#F5F5F5) */
