@@ -94,7 +94,8 @@ def init_db() -> None:
                     username TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
                     password_hash TEXT NOT NULL,
-                    created_at INTEGER NOT NULL
+                    created_at INTEGER NOT NULL,
+                    preferences_json TEXT NOT NULL DEFAULT '{}'
                 )
                 """
             )
@@ -240,6 +241,10 @@ def init_db() -> None:
                 ON token_usage(model, day_date)
                 """
             )
+            # Migração idempotente: garante coluna preferences_json em bancos existentes
+            user_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "preferences_json" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN preferences_json TEXT NOT NULL DEFAULT '{}'")
             _migrate_legacy_users(conn)
             conn.commit()
         _initialized = True
@@ -411,6 +416,46 @@ def verify_user_credentials_db(username: str, password: str) -> Optional[Dict[st
             )
             conn.commit()
         return {"username": row["username"], "name": row["name"]}
+
+
+def get_user_preferences_db(username: str) -> Dict[str, Any]:
+    """Retorna o dicionário de preferências salvas do usuário (vazio {} se ainda não configurado)."""
+    uname = (username or "").strip()
+    if not uname:
+        return {}
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT preferences_json FROM users WHERE username = ?",
+            (uname,),
+        ).fetchone()
+    if not row or not row["preferences_json"]:
+        return {}
+    try:
+        parsed = json.loads(row["preferences_json"])
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def update_user_preferences_db(username: str, updates: Dict[str, Any]) -> Dict[str, Any]:
+    """Mescla atualizações no JSON de preferências do usuário e persiste no SQLite."""
+    uname = (username or "").strip()
+    current = get_user_preferences_db(uname) if uname else {}
+    merged = dict(current)
+    for k, v in (updates or {}).items():
+        if v is None:
+            merged.pop(k, None)
+        else:
+            merged[k] = v
+    if uname:
+        payload = json.dumps(merged, ensure_ascii=False)
+        with connect() as conn:
+            conn.execute(
+                "UPDATE users SET preferences_json = ? WHERE username = ?",
+                (payload, uname),
+            )
+            conn.commit()
+    return merged
 
 
 # ============================================================================

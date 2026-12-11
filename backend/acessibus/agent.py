@@ -573,7 +573,7 @@ async def listarViagensRecentes(limite: int = 5, tool_context=None) -> dict:
     return {"total": len(trips), "viagens": trips}
 
 
-async def planejarVolta(preferencia: str = "LESS_WALKING", tool_context=None) -> dict:
+async def planejarVolta(preferencia: Optional[str] = None, tool_context=None) -> dict:
     """Inverte automaticamente o último trajeto do usuário para voltar ao ponto de origem (ex: 'como eu volto de onde vim?')."""
     user_id = str((tool_context.state.get("_user_id") if tool_context and hasattr(tool_context, "state") else None) or "admin")
     from modules.db import get_last_trip
@@ -1227,6 +1227,220 @@ async def _enrich_transit_step_async(step: dict, client: httpx.AsyncClient) -> t
     return passo_onibus, leg_meta
 
 
+_ROUTE_PREF_ALIASES = {
+    "BALANCED": "BALANCED",
+    "EQUILIBRADA": "BALANCED",
+    "EQUILIBRIO": "BALANCED",
+    "PADRAO": "BALANCED",
+    "LESS_WALKING": "LESS_WALKING",
+    "MENOS_CAMINHADA": "LESS_WALKING",
+    "ANDAR_MENOS": "LESS_WALKING",
+    "FEWER_TRANSFERS": "FEWER_TRANSFERS",
+    "MENOS_BALDEACOES": "FEWER_TRANSFERS",
+    "SEM_BALDEACAO": "FEWER_TRANSFERS",
+    "DIRETO": "FEWER_TRANSFERS",
+    "FASTEST": "FASTEST",
+    "MAIS_RAPIDA": "FASTEST",
+    "RAPIDA": "FASTEST",
+    "MAIS_RAPIDO": "FASTEST",
+}
+
+
+def _normalize_route_pref(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    key = (
+        str(raw)
+        .strip()
+        .upper()
+        .replace(" ", "_")
+        .replace("-", "_")
+        .replace("Ã", "A")
+        .replace("Á", "A")
+        .replace("Ç", "C")
+        .replace("Õ", "O")
+        .replace("Í", "I")
+    )
+    return _ROUTE_PREF_ALIASES.get(key)
+
+
+async def _load_user_preferences(tool_context) -> dict:
+    """Lê preferências do usuário do state da sessão (ou carrega do SQLite se ausente)."""
+    if tool_context and hasattr(tool_context, "state"):
+        cached = tool_context.state.get("user_preferences")
+        if isinstance(cached, dict):
+            return cached
+        uid = tool_context.state.get("_user_id")
+        if uid:
+            from modules.db import get_user_preferences_db
+            prefs = await asyncio.to_thread(get_user_preferences_db, str(uid))
+            tool_context.state["user_preferences"] = prefs
+            return prefs
+    return {}
+
+
+async def obterPreferenciasUsuario(tool_context=None) -> dict:
+    """Consulta as preferências salvas do usuário (preferência de rota e distância máxima de caminhada confortável)."""
+    prefs = await _load_user_preferences(tool_context)
+    return {
+        "preferencia_configurada": bool(prefs.get("preferencia_rota")),
+        "preferencia_rota": prefs.get("preferencia_rota"),
+        "distancia_max_caminhada_m": prefs.get("distancia_max_caminhada_m", 400),
+        "preferencias": prefs,
+    }
+
+
+async def atualizarPreferenciasUsuario(
+    preferencia_rota: Optional[str] = None,
+    distancia_max_caminhada_m: Optional[int] = None,
+    tool_context=None,
+) -> dict:
+    """Salva ou atualiza as preferências de viagem do usuário no perfil persistente.
+
+    Args:
+        preferencia_rota: BALANCED (equilibrada), LESS_WALKING (andar menos), FEWER_TRANSFERS (menos baldeações) ou FASTEST (chegar mais rápido).
+        distancia_max_caminhada_m: Distância máxima de caminhada confortável em metros (entre 100 e 2000; padrão 400).
+    """
+    updates: dict = {}
+    if preferencia_rota is not None:
+        norm = _normalize_route_pref(preferencia_rota)
+        if not norm:
+            return {
+                "erro": "Preferência inválida. Use BALANCED, LESS_WALKING, FEWER_TRANSFERS ou FASTEST.",
+            }
+        updates["preferencia_rota"] = norm
+    if distancia_max_caminhada_m is not None:
+        try:
+            dist_val = max(100, min(2000, int(distancia_max_caminhada_m)))
+            updates["distancia_max_caminhada_m"] = dist_val
+        except (TypeError, ValueError):
+            return {"erro": "Informe a distância máxima de caminhada em metros (ex: 400)."}
+
+    if not updates:
+        return {"erro": "Nenhuma preferência informada para atualizar."}
+
+    user_id = str((tool_context.state.get("_user_id") if tool_context and hasattr(tool_context, "state") else None) or "admin")
+    from modules.db import update_user_preferences_db
+    merged = await asyncio.to_thread(update_user_preferences_db, user_id, updates)
+    if tool_context and hasattr(tool_context, "state"):
+        tool_context.state["user_preferences"] = merged
+    return {
+        "salvo": True,
+        "preferencia_rota": merged.get("preferencia_rota"),
+        "distancia_max_caminhada_m": merged.get("distancia_max_caminhada_m", 400),
+        "preferencias": merged,
+    }
+
+
+def _parse_duration_seconds(raw: Optional[str]) -> Optional[float]:
+    if not raw or not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if val.endswith("s"):
+        try:
+            return float(val[:-1])
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_route_v2_metrics(route: dict, times: Optional[tuple], now: datetime) -> dict:
+    """Extrai métricas objetivas de uma rota da Routes API v2 para pontuação e comparação."""
+    leg = (route.get("legs") or [{}])[0]
+    steps = leg.get("steps") or []
+    walk_meters = 0
+    transit_count = 0
+    for step in steps:
+        mode = step.get("travelMode")
+        if mode == "WALK":
+            walk_meters += int(step.get("distanceMeters") or 0)
+        elif mode == "TRANSIT":
+            transit_count += 1
+
+    dur_sec = _parse_duration_seconds(route.get("duration"))
+    duration_min = (dur_sec / 60.0) if dur_sec is not None else 0.0
+    if times and len(times) == 2 and times[1] is not None:
+        arrival_offset_min = max(0.0, (times[1] - now).total_seconds() / 60.0)
+    else:
+        arrival_offset_min = duration_min
+
+    return {
+        "walk_meters": walk_meters,
+        "transit_count": transit_count,
+        "transfers": max(0, transit_count - 1),
+        "duration_min": round(duration_min, 1),
+        "arrival_offset_min": round(arrival_offset_min, 1),
+    }
+
+
+def _score_route_v2(
+    metrics: dict,
+    pref: str,
+    max_walk_m: int = 400,
+    is_raining: bool = False,
+) -> float:
+    """Calcula pontuação (menor = melhor) equilibrando chegada, baldeações e caminhada confortável."""
+    arrival_min = float(metrics.get("arrival_offset_min", 0.0))
+    transfers = int(metrics.get("transfers", 0))
+    walk_m = int(metrics.get("walk_meters", 0))
+
+    eff_max_walk = max(150, int(max_walk_m * 0.65)) if is_raining else max(100, int(max_walk_m))
+    excess_walk_m = max(0, walk_m - eff_max_walk)
+    walk_weight = 2.2 if is_raining else 1.5
+
+    if pref == "FASTEST":
+        return arrival_min + transfers * 2.0
+    if pref == "FEWER_TRANSFERS":
+        return transfers * 25.0 + arrival_min + (excess_walk_m / 100.0) * 1.0
+    if pref == "LESS_WALKING":
+        return (walk_m / 100.0) * (4.8 if is_raining else 4.0) + arrival_min + transfers * 6.0
+    # BALANCED (padrão): chegada + penalidade por baldeação (~11 min) + caminhada acima do confortável
+    return arrival_min + transfers * 11.0 + (excess_walk_m / 100.0) * walk_weight
+
+
+def _build_route_tradeoff(main_m: dict, alt_m: dict) -> dict:
+    """Compara a rota alternativa com a principal para o agente oferecer escolha quando houver trade-off real."""
+    diff_min = round(float(alt_m["arrival_offset_min"]) - float(main_m["arrival_offset_min"]))
+    diff_walk_m = int(alt_m["walk_meters"]) - int(main_m["walk_meters"])
+    diff_transfers = int(alt_m["transfers"]) - int(main_m["transfers"])
+
+    parts: list[str] = []
+    if diff_min <= -4:
+        parts.append(f"chega {abs(diff_min)} min antes")
+    elif diff_min >= 4:
+        parts.append(f"chega {diff_min} min depois")
+    else:
+        parts.append("chega no mesmo horário aproximado")
+
+    if diff_transfers < 0:
+        if alt_m["transfers"] == 0:
+            parts.append("sem baldeação")
+        else:
+            parts.append(f"com {abs(diff_transfers)} baldeação a menos")
+    elif diff_transfers > 0:
+        parts.append(f"com {diff_transfers} baldeação a mais")
+
+    if diff_walk_m <= -150:
+        parts.append(f"anda {abs(diff_walk_m)} m a menos")
+    elif diff_walk_m >= 150:
+        parts.append(f"anda {diff_walk_m} m a mais")
+
+    # Trade-off é relevante quando a alternativa traz pelo menos uma vantagem clara (tempo, menos baldeação ou menos caminhada)
+    tradeoff_relevante = (
+        diff_min <= -5
+        or diff_transfers < 0
+        or diff_walk_m <= -150
+    )
+
+    return {
+        "chegada_diferenca_min": diff_min,
+        "caminhada_diferenca_m": diff_walk_m,
+        "baldeacoes_diferenca": diff_transfers,
+        "tradeoff_relevante": tradeoff_relevante,
+        "resumo_comparacao": ", ".join(parts),
+    }
+
+
 def _summarize_alternative_route(route: dict) -> Optional[dict]:
     """Resume a rota alternativa (Plano B) sem chamadas extras de rede."""
     leg = (route.get("legs") or [{}])[0]
@@ -1260,7 +1474,7 @@ async def buscarHorarios(
     id_origem: str,
     id_destino: str,
     horario_partida: Optional[str] = None,
-    preferencia: str = "LESS_WALKING",
+    preferencia: Optional[str] = None,
     tool_context=None,
     horario_chegada: Optional[str] = None,
     antecedencia_minutos: int = 0,
@@ -1271,7 +1485,7 @@ async def buscarHorarios(
         id_origem: Place ID ou coordenadas da origem.
         id_destino: Place ID ou coordenadas do destino.
         horario_partida: Data e hora local de saída no formato AAAA-MM-DDTHH:MM.
-        preferencia: LESS_WALKING para andar menos ou FEWER_TRANSFERS para menos baldeações.
+        preferencia: Opcional. BALANCED (equilibrada), LESS_WALKING (andar menos), FEWER_TRANSFERS (menos baldeações) ou FASTEST (chegar mais rápido). Se omitido, usa a preferência salva do usuário (ou BALANCED).
         horario_chegada: Data e hora local do compromisso (AAAA-MM-DDTHH:MM), antes de descontar a antecedência.
         antecedencia_minutos: Quantos minutos antes do compromisso a pessoa quer chegar ao destino final.
     """
@@ -1304,20 +1518,32 @@ async def buscarHorarios(
         if u_lat is not None and u_lng is not None and not (u_lat == 0 and u_lng == 0):
             id_origem = f"{u_lat},{u_lng}"
 
-    # 1. Tenta Routes API v2 (computeRoutes) assíncrona com enriquecimento paralelo e rota alternativa
+    # Carrega preferências salvas do usuário (usadas quando `preferencia` não for informada explicitamente)
+    user_prefs = await _load_user_preferences(tool_context)
+    saved_route_pref = _normalize_route_pref(user_prefs.get("preferencia_rota"))
+    explicit_pref = _normalize_route_pref(preferencia)
+    routing_pref = explicit_pref or saved_route_pref or "BALANCED"
     try:
-        routing_pref = "FEWER_TRANSFERS" if (preferencia or "").upper() == "FEWER_TRANSFERS" else "LESS_WALKING"
-        body = {
+        max_walk_m = max(100, min(2000, int(user_prefs.get("distancia_max_caminhada_m") or 400)))
+    except (TypeError, ValueError):
+        max_walk_m = 400
+
+    # 1. Tenta Routes API v2 (computeRoutes) assíncrona com enriquecimento paralelo e ranking equilibrado
+    try:
+        body: dict = {
             "origin": _build_waypoint(id_origem),
             "destination": _build_waypoint(id_destino),
             "travelMode": "TRANSIT",
             "computeAlternativeRoutes": True,
             "languageCode": "pt-BR",
             "units": "METRIC",
-            "transitPreferences": {
-                "routingPreference": routing_pref,
-            },
         }
+        # Só envia transitPreferences.routingPreference quando o usuário quer otimização estrita;
+        # no modo BALANCED ou FASTEST omitimos para o Google retornar as rotas mais rápidas + alternativas no mesmo request.
+        if routing_pref in ("LESS_WALKING", "FEWER_TRANSFERS"):
+            body["transitPreferences"] = {
+                "routingPreference": routing_pref,
+            }
         if deadline:
             body["arrivalTime"] = deadline.astimezone(timezone.utc).isoformat(timespec="seconds")
         elif departure:
@@ -1377,14 +1603,20 @@ async def buscarHorarios(
         record_latency("maps_routes", (time.perf_counter() - t0) * 1000.0)
 
         if resp.status_code == 200:
-            routes = [(route, _route_v2_times(route)) for route in (resp.json().get("routes") or [])]
-            if deadline:
-                routes = [
-                    (route, times) for route, times in routes
-                    if times and now <= times[0] <= times[1] <= deadline
-                ]
-            if routes:
-                route, route_times = routes[0]
+            ref_time = departure or now
+            is_raining = bool(weather_info and weather_info.get("alerta_chuva"))
+            scored_routes = []
+            for route in (resp.json().get("routes") or []):
+                times = _route_v2_times(route)
+                if deadline and not (times and now <= times[0] <= times[1] <= deadline):
+                    continue
+                metrics = _extract_route_v2_metrics(route, times, ref_time)
+                score = _score_route_v2(metrics, routing_pref, max_walk_m=max_walk_m, is_raining=is_raining)
+                scored_routes.append((score, route, times, metrics))
+
+            scored_routes.sort(key=lambda item: item[0])
+            if scored_routes:
+                _, route, route_times, main_metrics = scored_routes[0]
                 leg = (route.get("legs") or [{}])[0]
                 loc_vals = route.get("localizedValues") or {}
                 steps = leg.get("steps") or []
@@ -1465,18 +1697,22 @@ async def buscarHorarios(
                     **arrival_info,
                     "api": "routes_v2",
                     "preferencia": routing_pref,
+                    "preferencia_configurada": bool(saved_route_pref),
                     "duracao_total": (loc_vals.get("duration") or {}).get("text", route.get("duration")),
                     "distancia_total": (loc_vals.get("distance") or {}).get("text", f"{route.get('distanceMeters', 0)} m"),
+                    "caminhada_total_m": main_metrics["walk_meters"],
                     "total_baldeacoes": max(0, len(transit_legs) - 1),
                     "ponto_desembarque": stop_name,
                     "passos": passos,
                 }
                 if route_times:
                     resultado_rota.update(_route_time_labels(route_times))
-                if len(routes) > 1:
-                    alt_route, alt_times = routes[1]
+                if len(scored_routes) > 1:
+                    _, alt_route, alt_times, alt_metrics = scored_routes[1]
                     alt = _summarize_alternative_route(alt_route)
                     if alt:
+                        alt["caminhada_total_m"] = alt_metrics["walk_meters"]
+                        alt["comparacao_com_principal"] = _build_route_tradeoff(main_metrics, alt_metrics)
                         if alt_times:
                             alt.update(_route_time_labels(alt_times))
                         resultado_rota["alternativa"] = alt
@@ -1589,7 +1825,16 @@ COMMON_TOOLS = [
     listarLembretes,
     cancelarLembrete,
     consultarClimaAtual,
+    obterPreferenciasUsuario,
+    atualizarPreferenciasUsuario,
 ]
+
+REGRAS_DE_PREFERENCIAS = """
+    **Preferências de viagem e escolha de rota:**
+    - Ao buscar rotas com `buscarHorarios`, NÃO force `preferencia="LESS_WALKING"` por conta própria — omita `preferencia` para usar o perfil salvo do usuário (ou o modo equilibrado `BALANCED`). Só passe `preferencia` explicitamente (`BALANCED`, `LESS_WALKING`, `FEWER_TRANSFERS` ou `FASTEST`) quando o usuário pedir algo específico na hora (ex: "quero andar menos hoje", "sem baldeação", "o mais rápido").
+    - Se `buscarHorarios` retornar `alternativa` com `comparacao_com_principal.tradeoff_relevante` igual a `true`, apresente a rota principal e, ao final, mencione brevemente a alternativa citando o trade-off (`resumo_comparacao`, ex: chega X min depois mas anda menos ou sem baldeação) e pergunte se prefere seguir com a primeira ou trocar para essa opção. Se o usuário escolher a alternativa, chame `buscarHorarios` com a preferência correspondente para atualizar o acompanhamento GPS.
+    - Se `preferencia_configurada` vier `false` (primeira conversa do usuário, perfil ainda vazio) — ou se o usuário apenas cumprimentar na primeira vez e `obterPreferenciasUsuario` mostrar `preferencia_configurada: false` — pergunte UMA única vez de forma curta e amigável (sem atrasar nem bloquear o pedido de rota atual) como ele prefere viajar normalmente: equilibrando tempo e conforto, andando menos (e até quantos metros prefere caminhar), evitando baldeações ou chegando o mais rápido possível. Assim que responder (ou quando pedir para mudar no futuro), salve com `atualizarPreferenciasUsuario`.
+"""
 
 REGRAS_DE_HORARIOS = """
     **Horários locais e compromisso (obrigatório):**
@@ -1618,7 +1863,7 @@ acessiBusTextAgent = Agent(
     **Regras de Comunicação (MUITO IMPORTANTE):**
     - Seja EXTREMAMENTE breve, direto e use linguagem do dia a dia.
     - Sempre que a rota trouxer `referencia_embarque` ou `referencia_desembarque` (ex: um terminal, praça ou local conhecido), cite esse ponto de referência junto com o endereço para facilitar a orientação.
-    - Se a rota trouxer `alternativa`, mencione brevemente que há um plano B (ex: outra linha/horário) caso o usuário prefira ou esteja apertado para pegar o primeiro ônibus.
+    - Se a rota trouxer `alternativa`, mencione brevemente que há um plano B (ex: outra linha/horário) e, quando `comparacao_com_principal.tradeoff_relevante` for `true`, pergunte se o usuário prefere a primeira opção ou a alternativa.
     - Se o usuário perguntar apenas o horário de uma linha de Sorocaba (ex: "que horas sai o 52?"), use diretamente `consultarHorariosUrbes`.
     - Se o usuário perguntar por quais ruas/bairros uma linha passa ou qual plataforma/ponto no terminal, use `consultarItinerarioUrbes`.
     - Se o usuário perguntar "falta muito para descer?" ou "onde estou?", use `statusViagem`.
@@ -1643,7 +1888,7 @@ acessiBusTextAgent = Agent(
     2. Use `buscarPlaceId` para o destino.
     3. Use `buscarHorarios` com `coordenadas_origem` (ou `place_id` de origem) e o `place_id` de destino.
     4. Retorne apenas o passo-a-passo. NUNCA cite os dados brutos da API, place IDs, coordenadas nem explique as ferramentas usadas.
-    """ + REGRAS_DE_HORARIOS,
+    """ + REGRAS_DE_HORARIOS + REGRAS_DE_PREFERENCIAS,
     tools=COMMON_TOOLS,
 )
 
@@ -1675,9 +1920,9 @@ acessiBusAudioAgent = Agent(
     - NUNCA descreva seu processo mental ou cite nomes de ferramentas que está chamando em plano de fundo.
     - Seja literal, simples e direto: "O ônibus vai passar às 14 horas e 10 minutos. Ande até o ponto da Praça e pegue a linha Bairro."
     - Sempre que a rota informar `referencia_embarque` ou `referencia_desembarque` (como um terminal ou local conhecido), fale esse ponto de referência junto com a rua, pois facilita muito para o passageiro se localizar.
-    - Se a rota trouxer `alternativa`, cite rapidamente que há uma segunda opção (plano B) caso ele perca ou prefira outro ônibus.
+    - Se a rota trouxer `alternativa`, cite rapidamente que há uma segunda opção (plano B) e, quando `comparacao_com_principal.tradeoff_relevante` for `true`, pergunte de forma curta se ele prefere seguir com a primeira ou trocar pela alternativa.
     - Use `obterDataHoraAtual` sempre que precisar da hora exata, dia da semana ou feriado (nunca chute o horário), `consultarHorariosUrbes` para horários de uma linha, `consultarItinerarioUrbes` para saber por onde uma linha passa ou sua plataforma, `statusViagem` quando perguntarem quanto falta ou onde estão, `orientarDirecaoPonto` quando perguntarem para que lado virar até o ponto, `avancarProximaEtapa` se o passageiro avisar que já pegou o próximo ônibus numa baldeação, `buscarHistoricoConversa` se precisarem relembrar algo falado antes na conversa, `salvarLocalFavorito` / `listarLocaisFavoritos` / `removerLocalFavorito` para favoritos por voz, `planejarVolta` / `listarViagensRecentes` para voltar de onde veio, `agendarLembreteSaida` / `listarLembretes` / `cancelarLembrete` para lembretes de saída, e `consultarClimaAtual` para previsão de chuva/tempo (e cite brevemente `alerta_clima` se vier na rota).
-    """ + REGRAS_DE_HORARIOS,
+    """ + REGRAS_DE_HORARIOS + REGRAS_DE_PREFERENCIAS,
     tools=COMMON_TOOLS,
 )
 

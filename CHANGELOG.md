@@ -4,6 +4,14 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.13.0] - 2026-12-11
+
+### Added
+- **Preferências persistentes do usuário (`backend/modules/db.py`, `backend/modules/runner.py`, `backend/acessibus/agent.py`):** nova coluna extensível `preferences_json` na tabela `users` (vazia `{}` ao criar conta, com migração automática) e tools `obterPreferenciasUsuario` e `atualizarPreferenciasUsuario` para o agente perguntar na primeira conversa e salvar o perfil de viagem (`BALANCED`, `LESS_WALKING`, `FEWER_TRANSFERS`, `FASTEST`) e a distância máxima de caminhada confortável (`distancia_max_caminhada_m`).
+
+### Changed
+- **Ranking equilibrado de rotas e comparação de trade-offs (`backend/acessibus/agent.py`):** `buscarHorarios` e `planejarVolta` passam a usar o modo equilibrado (`BALANCED`) ou a preferência salva do usuário em vez de forçar `LESS_WALKING`, pontuando rotas candidatas por horário de chegada, baldeações e caminhada excedente (com ajuste automático em caso de chuva) e sinalizando `tradeoff_relevante` na alternativa para o agente oferecer a escolha ao usuário.
+
 ## [1.12.6] - 2026-12-10
 
 ### Changed

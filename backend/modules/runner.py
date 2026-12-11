@@ -202,6 +202,8 @@ async def process_text_message(data: ChatRequest, isAudio: Optional[bool] = Fals
     initial_state = saved_data.get("state", {}) if isinstance(saved_data, dict) else {}
     initial_state["_user_id"] = data.userID
     initial_state["_session_id"] = data.sessionID
+    from modules.db import get_user_preferences_db
+    initial_state["user_preferences"] = await asyncio.to_thread(get_user_preferences_db, data.userID)
 
     # Atualiza a localização real do usuário no estado da sessão, se enviada pelo frontend
     if data.lat is not None and data.lng is not None and not (data.lat == 0 and data.lng == 0):
@@ -330,6 +332,8 @@ async def process_audio_stream(
     initial_state = saved_data.get("state", {}) if isinstance(saved_data, dict) else {}
     initial_state["_user_id"] = userID
     initial_state["_session_id"] = sessionID
+    from modules.db import get_user_preferences_db
+    initial_state["user_preferences"] = await asyncio.to_thread(get_user_preferences_db, userID)
 
     if lat is not None and lng is not None and not (lat == 0 and lng == 0):
         initial_state["user_lat"] = lat
