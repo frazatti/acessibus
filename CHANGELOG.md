@@ -12,6 +12,12 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o 
 ### Changed
 - **Ranking equilibrado de rotas e comparação de trade-offs (`backend/acessibus/agent.py`):** `buscarHorarios` e `planejarVolta` passam a usar o modo equilibrado (`BALANCED`) ou a preferência salva do usuário em vez de forçar `LESS_WALKING`, pontuando rotas candidatas por horário de chegada, baldeações e caminhada excedente (com ajuste automático em caso de chuva) e sinalizando `tradeoff_relevante` na alternativa para o agente oferecer a escolha ao usuário.
 
+## [1.12.7] - 2026-12-11
+
+### Alterado
+
+- Move o botão “Sair da conta” para a seção Conta, no topo de Configurações.
+
 ## [1.12.6] - 2026-12-10
 
 ### Changed
