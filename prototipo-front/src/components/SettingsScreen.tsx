@@ -42,6 +42,10 @@ export function SettingsScreen({ headingRef, account, preferences, onChange, onL
           <p className="account-detail">{`Nome: ${account.name}${accountRowTrailingSpace}`}</p>
           <p className="account-detail">{`Usuário: ${account.userId}${accountRowTrailingSpace}`}</p>
         </div>
+        <button className="settings-logout" type="button" disabled={isLoggingOut} onClick={logout}>
+          {isLoggingOut ? 'Saindo…' : 'Sair da conta'}
+        </button>
+        <div role="alert" className={logoutError ? 'error-message' : 'sr-only'}>{logoutError}</div>
       </section>
 
       <section className="settings-section" aria-labelledby="settings-accessibility">
@@ -118,10 +122,6 @@ export function SettingsScreen({ headingRef, account, preferences, onChange, onL
         {location}
       </section>
 
-      <button className="settings-logout" type="button" disabled={isLoggingOut} onClick={logout}>
-        {isLoggingOut ? 'Saindo…' : 'Sair da conta'}
-      </button>
-      <div role="alert" className={logoutError ? 'error-message' : 'sr-only'}>{logoutError}</div>
       <AppVersion />
     </div>
   );
