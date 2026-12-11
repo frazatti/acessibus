@@ -5,23 +5,34 @@
   "main": "index.ts",
   "scripts": {
     "start": "expo start",
-    "android": "expo start --android",
-    "ios": "expo start --ios",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
     "web": "expo start --web",
     "build:web": "expo export --platform web",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "build:apk": "npx eas-cli build --platform android --profile preview",
+    "test": "node --experimental-strip-types --test"
   },
   "dependencies": {
-    "expo": "~52.0.0",
-    "expo-location": "~18.0.0",
-    "expo-status-bar": "~2.0.0",
-    "react": "18.3.1",
-    "react-dom": "18.3.1",
-    "react-native": "0.76.7",
-    "react-native-web": "~0.19.13"
+    "@react-native-async-storage/async-storage": "2.2.0",
+    "base64-js": "^1.5.1",
+    "expo": "~55.0.0",
+    "expo-crypto": "~55.0.19",
+    "expo-dev-client": "~55.0.41",
+    "expo-location": "~55.1.15",
+    "expo-secure-store": "~55.0.18",
+    "expo-splash-screen": "~55.0.25",
+    "expo-status-bar": "~55.0.0",
+    "expo-task-manager": "~55.0.20",
+    "mdast-util-from-markdown": "^2.0.2",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "react-native": "0.83.10",
+    "react-native-safe-area-context": "~5.6.2",
+    "react-native-web": "~0.21.0"
   },
   "devDependencies": {
-    "@types/react": "~18.3.12",
-    "typescript": "~5.6.3"
+    "@types/react": "~19.2.0",
+    "typescript": "~5.9.2"
   }
 }

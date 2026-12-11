@@ -71,7 +71,7 @@ O público-alvo são pessoas **cegas e com baixa visão** usando **TalkBack (And
 
 ## 6. Git, Versionamento e Changelog
 
-- **Branch de trabalho:** todo desenvolvimento acontece em `dev`. Só faça commit ou push quando o time solicitar.
+- **Branch de trabalho:** o desenvolvimento acontece em `dev`. A migração do frontend em `frontend/` para React Native com Expo e a preparação do APK Android acontecem em `feat/react-native-android`. Só faça commit ou push quando o time solicitar.
 - **Versão (`MAJOR.MINOR.PATCH`) a cada commit:** antes de commitar, suba a versão com:
   - `node tools/version.mjs patch` (correções, ajustes, docs, manutenção — ex.: `1.0.0` → `1.0.1`)
   - `node tools/version.mjs minor` (features relevantes — ex.: `1.0.1` → `1.1.0`)

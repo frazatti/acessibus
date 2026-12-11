@@ -1,11 +1,14 @@
+import type { GpsReading } from './location.types';
+
 export interface AudioSessionCallbacks {
-  onStatus?: (status: string) => void;
   onError?: (err: Error) => void;
 }
 
 export interface LiveAudioDriver {
-  start(wsUrl: string, callbacks?: AudioSessionCallbacks): Promise<void>;
-  beginTurn(): void;
-  endTurn(): void;
+  start(wsUrl: string, token: string, callbacks?: AudioSessionCallbacks): Promise<void>;
+  beginTurn(): Promise<void>;
+  endTurn(): Promise<void>;
   stop(): Promise<void>;
+  updateLocation(reading: GpsReading): void;
+  beep(started: boolean): void;
 }

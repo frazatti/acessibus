@@ -971,8 +971,9 @@ async def websocket_chat(
     token: Optional[str] = None,
 ):
     if is_auth_required():
-        claims = verify_auth_token(token or get_login_session_token(websocket.cookies.get(LOGIN_COOKIE, "")))
-        if not claims or claims.get("sub") != userID:
+        try:
+            require_user_token(websocket, expected_user_id=userID, fallback_token=token or "")
+        except HTTPException:
             await websocket.close(code=4401)
             return
     await process_audio_stream(websocket, userID, sessionID, lat=lat, lng=lng, accuracy=accuracy)

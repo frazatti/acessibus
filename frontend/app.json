@@ -5,7 +5,19 @@
     "version": "1.8.0",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
-    "newArchEnabled": true,
+    "icon": "./assets/icon.png",
+    "plugins": [
+      "expo-secure-store",
+      ["expo-splash-screen", {
+        "image": "./assets/icon.png",
+        "imageWidth": 112,
+        "backgroundColor": "#0B2D59"
+      }],
+      ["expo-location", {
+        "isAndroidBackgroundLocationEnabled": true,
+        "isAndroidForegroundServiceEnabled": true
+      }]
+    ],
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "org.acessibus.app",

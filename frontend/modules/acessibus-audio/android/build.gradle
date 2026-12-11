@@ -1,0 +1,15 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'org.acessibus.audio'
+version = '1.0.0'
+
+android {
+  namespace "org.acessibus.audio"
+  defaultConfig {
+    versionCode 1
+    versionName project.version.toString()
+  }
+}

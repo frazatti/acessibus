@@ -4,6 +4,17 @@ Todas as mudanças notáveis do projeto **AcessiBus** serão documentadas neste 
 
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento segue [SemVer](https://semver.org/lang/pt-BR/).
 
+## [1.13.0] - 2026-12-11
+
+### Adicionado
+
+- Prepara o app React Native com Expo para gerar APKs Android e adiciona um módulo nativo de áudio PCM para o assistente de voz.
+
+### Alterado
+
+- Organiza as telas de conversa, voz e configurações, com persistência de preferências e sessão e acompanhamento de localização.
+- Aceita autenticação Bearer no WebSocket de áudio usado pelo aplicativo.
+
 ## [1.12.5] - 2026-12-11
 
 ### Alterado

@@ -9,6 +9,7 @@ import time
 from collections import deque
 from typing import Any, Dict, List, Optional
 from fastapi import HTTPException, Request
+from starlette.requests import HTTPConnection
 from modules.db import (
     create_user_db,
     delete_user_db,
@@ -284,14 +285,16 @@ def get_login_session_token(session_id: str) -> str:
     return token
 
 
-def require_user_token(request: Request, expected_user_id: Optional[str] = None) -> Dict[str, Any]:
+def require_user_token(
+    request: HTTPConnection, expected_user_id: Optional[str] = None, *, fallback_token: str = ""
+) -> Dict[str, Any]:
     """Valida Authorization: Bearer <user_token> (HMAC-SHA256)."""
     auth = request.headers.get("authorization", "")
     parts = auth.split(" ", 1)
     token = (
         parts[1].strip()
         if len(parts) == 2 and parts[0].lower() == "bearer"
-        else get_login_session_token(request.cookies.get(LOGIN_COOKIE, ""))
+        else fallback_token or get_login_session_token(request.cookies.get(LOGIN_COOKIE, ""))
     )
     claims = verify_auth_token(token)
     if not claims:

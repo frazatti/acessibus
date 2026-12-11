@@ -1,0 +1,10 @@
+/android/
+/ios/
+/dist/
+/modules/acessibus-audio/android/build/
+/.env.*
+*.apk
+*.aab
+*.jks
+*.keystore
+credentials.json
